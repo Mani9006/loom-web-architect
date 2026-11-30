@@ -16,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
+import { parseCommaList, parseCompTarget } from "@/lib/mc-collection";
 
 interface Resume {
   id: string;
@@ -106,7 +107,11 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
         .select("id,title,updated_at")
         .order("updated_at", { ascending: false })
         .limit(20);
-      setResumes(data ?? []);
+      const list = data ?? [];
+      setResumes(list);
+      // A restored draft can point at a resume that has since been deleted,
+      // drop it so the insert doesn't fail on the foreign key.
+      setResumeId((cur) => (cur && !list.some((r) => r.id === cur) ? "" : cur));
     })();
   }, [open]);
 
@@ -166,16 +171,10 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
     }
 
     const targetProfile = {
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: parseCommaList(targetRolesText),
+      target_locations: parseCommaList(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: parseCompTarget(compTarget),
       visa_status: visa,
     };
 
@@ -216,7 +215,7 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
               <Label htmlFor="mc-name">Session name</Label>
               <Input
                 id="mc-name"
-                placeholder="e.g. ML Engineer, financial services"
+                placeholder="e.g. ML Engineer – financial services"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 autoFocus
