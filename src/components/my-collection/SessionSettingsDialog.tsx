@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/hooks/use-toast";
+import { parseCommaList, parseCompTarget } from "@/lib/mc-collection";
 import { Archive } from "lucide-react";
 
 interface Resume {
@@ -93,16 +94,10 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
     setSaving(true);
     const targetProfile = {
       ...(session.target_profile ?? {}),
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: parseCommaList(targetRolesText),
+      target_locations: parseCommaList(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: parseCompTarget(compTarget),
       visa_status: visa,
     };
     const updates = {
@@ -147,7 +142,7 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
         <DialogHeader>
           <DialogTitle>Session settings</DialogTitle>
           <DialogDescription>
-            Edit who this session is targeting. Changes apply right away, Discover and the AI tailor
+            Edit who this session is targeting. Changes apply right away: Discover and the AI tailor
             both pull from these values.
           </DialogDescription>
         </DialogHeader>
@@ -167,7 +162,7 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
             <Label htmlFor="mc-set-resume">Master resume</Label>
             <Select value={resumeId || ""} onValueChange={setResumeId} disabled={saving}>
               <SelectTrigger id="mc-set-resume">
-                <SelectValue placeholder="None, pick a resume" />
+                <SelectValue placeholder="None – pick a resume" />
               </SelectTrigger>
               <SelectContent>
                 {resumes.map((r) => (

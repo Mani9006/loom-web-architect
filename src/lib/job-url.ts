@@ -156,3 +156,30 @@ export function resolveJobUrl(
   // Otherwise, trust the URL (could be a company ATS we don't recognize)
   return { url, isFallback: false, label: "Apply" };
 }
+
+/**
+ * Normalizes a user- or AI-supplied URL into something safe to put in an
+ * `<a href>`. Only http(s) URLs are allowed, a bare domain such as
+ * "jobs.lever.co/acme/123" gets an https:// prefix, and anything else
+ * (javascript:, data:, mailto:, garbage) returns null so the caller can
+ * hide the link instead of rendering an injectable href.
+ */
+export function toSafeExternalUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let value = String(raw).trim();
+  if (!value) return null;
+  // Bare domain / path without a scheme, assume https.
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(value)) {
+    if (value.startsWith("//")) value = value.slice(2);
+    if (!/^[^\s/]+\.[^\s/]+/.test(value)) return null;
+    value = `https://${value}`;
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname || !parsed.hostname.includes(".")) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}

@@ -51,7 +51,9 @@ export default function ResumesTab({
   const [editing, setEditing] = useState<TailoredResume | null>(null);
   const [renaming, setRenaming] = useState<TailoredResume | null>(null);
   const [renameValue, setRenameValue] = useState("");
-  const focusHandled = useRef(false);
+  // Tracks which deep-linked id was already handled, so a later link to a
+  // different resume still opens it.
+  const focusHandled = useRef<string | null>(null);
 
   async function load() {
     setLoading(true);
@@ -74,9 +76,9 @@ export default function ResumesTab({
 
   // Open the deep-linked resume's editor once, as soon as it's in the loaded list.
   useEffect(() => {
-    if (focusHandled.current || !focusResumeId || loading) return;
+    if (!focusResumeId || loading || focusHandled.current === focusResumeId) return;
     const match = resumes.find((r) => r.id === focusResumeId);
-    focusHandled.current = true;
+    focusHandled.current = focusResumeId;
     if (match) {
       setEditing(match);
     } else {
