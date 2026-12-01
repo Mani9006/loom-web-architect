@@ -3,6 +3,7 @@ import { Card } from "@/components/ui/card";
 import { BarChart3, Briefcase, FileText, Star } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
+import { computeFunnel } from "@/lib/mc-collection";
 
 interface StatusCounts {
   total: number;
@@ -37,7 +38,7 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
         const [jobsResult, resumesResult] = await Promise.all([
           (supabase as any)
             .from("mc_tracked_jobs")
-            .select("status")
+            .select("status,applied_at")
             .eq("session_id", sessionId)
             .is("deleted_at", null),
           (supabase as any)
@@ -51,16 +52,15 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
         if (jobsResult.error) throw new Error(jobsResult.error.message);
         if (resumesResult.error) throw new Error(resumesResult.error.message);
 
-        const rows: { status: string }[] = jobsResult.data ?? [];
-        const tally = (s: string) => rows.filter((r) => r.status === s).length;
+        const funnel = computeFunnel(jobsResult.data ?? []);
 
         setCounts({
-          total: rows.length,
-          saved: tally("saved"),
-          applied: tally("applied"),
-          interview: tally("interview") + tally("take_home"),
-          offer: tally("offer"),
-          rejected: tally("rejected"),
+          total: funnel.total,
+          saved: funnel.saved,
+          applied: funnel.applied,
+          interview: funnel.interviews,
+          offer: funnel.offers,
+          rejected: funnel.rejected,
           resumes: resumesResult.count ?? 0,
         });
       } catch (e) {
@@ -79,10 +79,10 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
     };
   }, [sessionId]);
 
+  // Share of applications that reached an interview, take-home, or offer.
+  // Offers are already counted inside `interview` (see computeFunnel).
   const responseRate =
-    counts.applied > 0
-      ? Math.round(((counts.interview + counts.offer) / counts.applied) * 100)
-      : null;
+    counts.applied > 0 ? Math.round((counts.interview / counts.applied) * 100) : null;
 
   return (
     <div className="space-y-4">
@@ -123,7 +123,7 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
           />
           {responseRate !== null && (
             <StatCard
-              label="Response rate"
+              label="Interview rate"
               value={`${responseRate}%`}
               icon={<BarChart3 className="w-4 h-4 text-amber-500" />}
             />
@@ -131,12 +131,52 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
         </div>
       )}
 
-      <Card className="p-6 text-center border-dashed">
-        <BarChart3 className="w-10 h-10 mx-auto text-muted-foreground/50 mb-3" />
-        <p className="text-sm text-muted-foreground max-w-md mx-auto">
-          Detailed charts (days-to-interview, top companies, AI tokens used) coming in a future update.
-        </p>
-      </Card>
+      {!loading && counts.total > 0 ? (
+        <Card className="p-5">
+          <h3 className="text-sm font-medium mb-1">Pipeline</h3>
+          <p className="text-xs text-muted-foreground mb-4">
+            How far your cards have progressed. Each stage counts every card that reached it.
+          </p>
+          <div className="space-y-3">
+            {[
+              { label: "On the board", value: counts.total },
+              { label: "Applied", value: counts.applied },
+              { label: "Interview or later", value: counts.interview },
+              { label: "Offer", value: counts.offer },
+            ].map((stage) => {
+              const pct = counts.total > 0 ? Math.round((stage.value / counts.total) * 100) : 0;
+              return (
+                <div key={stage.label}>
+                  <div className="flex items-center justify-between text-xs mb-1">
+                    <span>{stage.label}</span>
+                    <span className="text-muted-foreground tabular-nums">
+                      {stage.value} · {pct}%
+                    </span>
+                  </div>
+                  <div
+                    className="h-2 rounded-full bg-muted overflow-hidden"
+                    role="progressbar"
+                    aria-label={stage.label}
+                    aria-valuenow={pct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    <div className="h-full rounded-full bg-primary" style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      ) : !loading ? (
+        <Card className="p-6 text-center border-dashed">
+          <BarChart3 className="w-10 h-10 mx-auto text-muted-foreground/50 mb-3" />
+          <p className="text-sm text-muted-foreground max-w-md mx-auto">
+            Save jobs to the Board from Discover, or add one manually, and your pipeline will show up
+            here.
+          </p>
+        </Card>
+      ) : null}
     </div>
   );
 }

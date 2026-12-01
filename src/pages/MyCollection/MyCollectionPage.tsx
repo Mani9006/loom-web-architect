@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useToast } from "@/hooks/use-toast";
 import NewSessionWizard from "@/components/my-collection/NewSessionWizard";
+import { computeFunnel } from "@/lib/mc-collection";
 
 interface MCSession {
   id: string;
@@ -63,24 +64,30 @@ export default function MyCollectionPage() {
     try {
       const { data } = await (supabase as any)
         .from("mc_tracked_jobs")
-        .select("session_id,status")
+        .select("session_id,status,applied_at")
         .in("session_id", sessionIds)
         .is("deleted_at", null);
-      const rows: { session_id: string; status: string }[] = data ?? [];
+      const rows: { session_id: string; status: string; applied_at: string | null }[] = data ?? [];
+      const bySession = new Map<string, typeof rows>();
+      for (const r of rows) {
+        const list = bySession.get(r.session_id);
+        if (list) list.push(r);
+        else bySession.set(r.session_id, [r]);
+      }
       const map: Record<string, SessionStats> = {};
       for (const sid of sessionIds) {
-        const jobRows = rows.filter((r) => r.session_id === sid);
+        // Cumulative counts: a card that moved on to Interview or Offer still
+        // counts as applied (see computeFunnel).
+        const funnel = computeFunnel(bySession.get(sid) ?? []);
         map[sid] = {
-          discovered: jobRows.length,
-          applied: jobRows.filter((r) => r.status === "applied").length,
-          interviews:
-            jobRows.filter((r) => r.status === "interview").length +
-            jobRows.filter((r) => r.status === "take_home").length,
+          discovered: funnel.total,
+          applied: funnel.applied,
+          interviews: funnel.interviews,
         };
       }
       setStatsMap(map);
     } catch {
-      // Non-critical, cards just show "," if this fails.
+      // Non-critical, cards just show a dash if this fails.
     }
   }
 
@@ -156,6 +163,7 @@ export default function MyCollectionPage() {
         <Badge variant="outline" className="font-normal">
           {activeSessions.length}/{ACTIVE_LIMIT} active
         </Badge>
+        {atCap && <span>Archive a session to start a new one.</span>}
         {archivedSessions.length > 0 && (
           <button
             onClick={() => setShowArchived((s) => !s)}
@@ -193,6 +201,24 @@ export default function MyCollectionPage() {
               />
             ))}
           </div>
+
+          {activeSessions.length === 0 && (
+            <Card className="p-8 text-center border-dashed">
+              <p className="text-sm text-muted-foreground mb-4">
+                No active sessions. Start a new search, or reactivate one from the archive.
+              </p>
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button onClick={() => setWizardOpen(true)}>
+                  <Plus className="w-4 h-4 mr-1" /> New session
+                </Button>
+                {!showArchived && (
+                  <Button variant="outline" onClick={() => setShowArchived(true)}>
+                    <Archive className="w-4 h-4 mr-1" /> Show archived
+                  </Button>
+                )}
+              </div>
+            </Card>
+          )}
 
           {showArchived && archivedSessions.length > 0 && (
             <>
@@ -251,8 +277,18 @@ function SessionCard({
 
   return (
     <Card
-      className="p-5 hover:border-primary/40 transition-colors cursor-pointer relative group"
+      className="p-5 hover:border-primary/40 transition-colors cursor-pointer relative group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       onClick={onOpen}
+      role="link"
+      tabIndex={0}
+      aria-label={`Open session ${session.name}`}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpen();
+        }
+      }}
     >
       <div className="flex items-start justify-between mb-3">
         <h3 className="font-medium text-[15px] leading-tight pr-8 line-clamp-2">{session.name}</h3>
@@ -262,7 +298,12 @@ function SessionCard({
             onClick={(e) => e.stopPropagation()}
             className="absolute top-3 right-3"
           >
-            <Button variant="ghost" size="icon" className="h-7 w-7 opacity-0 group-hover:opacity-100">
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="Session actions"
+              className="h-7 w-7 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+            >
               <MoreVertical className="w-4 h-4" />
             </Button>
           </DropdownMenuTrigger>
@@ -296,9 +337,9 @@ function SessionCard({
       )}
 
       <div className="grid grid-cols-3 gap-2 text-center mt-4 pt-3 border-t">
-        <SessionStat label="On board" value={stats?.discovered ?? ","} />
-        <SessionStat label="Applied" value={stats?.applied ?? ","} />
-        <SessionStat label="Interviews" value={stats?.interviews ?? ","} />
+        <SessionStat label="On board" value={stats?.discovered ?? "–"} />
+        <SessionStat label="Applied" value={stats?.applied ?? "–"} />
+        <SessionStat label="Interviews" value={stats?.interviews ?? "–"} />
       </div>
 
       <div className="text-[10px] text-muted-foreground mt-3 flex items-center gap-1">

@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { normalizeUserUrl } from "@/lib/mc-collection";
 import { useToast } from "@/hooks/use-toast";
 import { Trash2 } from "lucide-react";
 
@@ -69,12 +70,21 @@ export default function EditTrackedJobDialog({ open, onClose, job, onSaved, onDe
       });
       return;
     }
+    const normalizedUrl = normalizeUserUrl(applyUrl);
+    if (normalizedUrl === null) {
+      toast({
+        title: "Check the application link",
+        description: "Use a full web address, for example https://company.com/careers/123.",
+        variant: "destructive",
+      });
+      return;
+    }
     setSaving(true);
     const updates = {
       company: company.trim(),
       job_title: jobTitle.trim(),
       location: location.trim() || null,
-      apply_url: applyUrl.trim() || null,
+      apply_url: normalizedUrl || null,
       jd_md: jdMd.trim() || null,
       notes: notes.trim() || null,
     };

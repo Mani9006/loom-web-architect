@@ -25,6 +25,9 @@ import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/hooks/use-toast";
 import { Archive } from "lucide-react";
 
+/** Radix Select can't use "" as an item value, so "no master resume" gets a sentinel. */
+const NO_RESUME = "__none__";
+
 interface Resume {
   id: string;
   title: string | null;
@@ -81,7 +84,19 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
         .select("id,title,updated_at")
         .order("updated_at", { ascending: false })
         .limit(20);
-      setResumes((data as Resume[]) ?? []);
+      let list = (data as Resume[]) ?? [];
+      // The pinned master resume may be older than the 20 most recent; fetch
+      // it too so the select shows its name instead of a blank value.
+      const pinned = session.master_resume_id;
+      if (pinned && !list.some((r) => r.id === pinned)) {
+        const { data: extra } = await supabase
+          .from("resumes")
+          .select("id,title,updated_at")
+          .eq("id", pinned)
+          .maybeSingle();
+        if (extra) list = [...list, extra as Resume];
+      }
+      setResumes(list);
     })();
   }, [open, session]);
 
@@ -165,11 +180,16 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
 
           <div>
             <Label htmlFor="mc-set-resume">Master resume</Label>
-            <Select value={resumeId || ""} onValueChange={setResumeId} disabled={saving}>
+            <Select
+              value={resumeId || NO_RESUME}
+              onValueChange={(v) => setResumeId(v === NO_RESUME ? "" : v)}
+              disabled={saving}
+            >
               <SelectTrigger id="mc-set-resume">
                 <SelectValue placeholder="None, pick a resume" />
               </SelectTrigger>
               <SelectContent>
+                <SelectItem value={NO_RESUME}>None (use my most recent resume)</SelectItem>
                 {resumes.map((r) => (
                   <SelectItem key={r.id} value={r.id}>
                     {r.title || "(untitled)"}
