@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
+import { jobKey, safeExternalUrl } from "@/lib/mc-collection";
 
 interface Props {
   open: boolean;
@@ -117,12 +118,39 @@ export default function AddJobManuallyDialog({ open, onClose, sessionId, onCreat
       });
       return;
     }
+    const normalizedUrl = applyUrl.trim() ? safeExternalUrl(applyUrl) : null;
+    if (applyUrl.trim() && !normalizedUrl) {
+      toast({
+        title: "Apply URL doesn't look right",
+        description: "Use a full web address like https://company.com/careers/123, or leave it blank.",
+        variant: "destructive",
+      });
+      return;
+    }
     setSaving(true);
 
     const { data: userData, error: userErr } = await supabase.auth.getUser();
     if (userErr || !userData?.user) {
       setSaving(false);
       toast({ title: "Not signed in", variant: "destructive" });
+      return;
+    }
+
+    // Guard against accidentally adding the same posting twice.
+    const { data: existing } = await (supabase as any)
+      .from("mc_tracked_jobs")
+      .select("company,job_title")
+      .eq("session_id", sessionId)
+      .is("deleted_at", null);
+    const key = jobKey(company, jobTitle);
+    const isDuplicate = ((existing ?? []) as { company: string; job_title: string }[]).some(
+      (row) => jobKey(row.company ?? "", row.job_title ?? "") === key,
+    );
+    if (
+      isDuplicate &&
+      !window.confirm(`"${jobTitle.trim()}" at ${company.trim()} is already on this board. Add it again anyway?`)
+    ) {
+      setSaving(false);
       return;
     }
 
@@ -135,7 +163,7 @@ export default function AddJobManuallyDialog({ open, onClose, sessionId, onCreat
         job_title: jobTitle.trim(),
         company: company.trim(),
         location: location.trim() || null,
-        apply_url: applyUrl.trim() || null,
+        apply_url: normalizedUrl,
         jd_md: jdMd.trim() || null,
         status: "saved",
       })
@@ -185,7 +213,7 @@ export default function AddJobManuallyDialog({ open, onClose, sessionId, onCreat
         </DialogHeader>
 
         <div className="space-y-3 py-2">
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <Label htmlFor="mc-add-company">Company *</Label>
               <Input
@@ -207,7 +235,7 @@ export default function AddJobManuallyDialog({ open, onClose, sessionId, onCreat
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <Label htmlFor="mc-add-location">Location</Label>
               <Input

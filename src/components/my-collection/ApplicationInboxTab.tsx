@@ -96,12 +96,25 @@ export default function ApplicationInboxTab({ sessionId }: { sessionId: string }
       .update({ is_read: true })
       .eq("session_id", sessionId)
       .eq("is_read", false);
-    if (!error) setMessages((current) => current.map((message) => ({ ...message, is_read: true })));
+    if (error) {
+      const safeError = toUserFacingError(error, {
+        operation: "mark_inbox_read",
+        defaultMessage: "Messages could not be marked as read.",
+      });
+      toast({ title: "Couldn't update inbox", description: safeError.message, variant: "destructive" });
+      return;
+    }
+    setMessages((current) => current.map((message) => ({ ...message, is_read: true })));
   }
 
   async function copyCode(code: string) {
-    await navigator.clipboard.writeText(code);
-    toast({ title: "Verification code copied" });
+    try {
+      await navigator.clipboard.writeText(code);
+      toast({ title: "Verification code copied" });
+    } catch {
+      // Clipboard API is unavailable on insecure origins and some browsers.
+      toast({ title: "Couldn't copy automatically", description: `Your code is ${code}` });
+    }
   }
 
   return (

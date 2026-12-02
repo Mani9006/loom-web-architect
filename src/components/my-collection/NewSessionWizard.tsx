@@ -16,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
+import { parseList } from "@/lib/mc-collection";
 
 interface Resume {
   id: string;
@@ -137,6 +138,13 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
     clearDraft();
   }
 
+  function handleDismiss() {
+    // Escape / click-outside: keep the draft so an accidental dismiss doesn't
+    // throw away what was typed. Only the explicit Cancel button wipes it.
+    if (submitting) return;
+    onClose();
+  }
+
   function handleCancel() {
     // User explicitly cancelling, clear so they get a fresh form next time.
     resetForm();
@@ -146,6 +154,11 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
   async function createSession() {
     if (!name.trim()) {
       toast({ title: "Session needs a name" });
+      return;
+    }
+    const compNumber = compTarget.trim() ? Number(compTarget.replace(/[$,\s]/g, "")) : null;
+    if (compNumber !== null && (!Number.isFinite(compNumber) || compNumber < 0)) {
+      toast({ title: "Target comp must be a positive number", variant: "destructive" });
       return;
     }
     setSubmitting(true);
@@ -166,16 +179,10 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
     }
 
     const targetProfile = {
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: parseList(targetRolesText),
+      target_locations: parseList(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: compNumber,
       visa_status: visa,
     };
 
@@ -200,7 +207,7 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
   }
 
   return (
-    <Dialog open={open} onOpenChange={(v) => !v && handleCancel()}>
+    <Dialog open={open} onOpenChange={(v) => !v && handleDismiss()}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>New Session</DialogTitle>
@@ -219,6 +226,13 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
                 placeholder="e.g. ML Engineer, financial services"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && name.trim()) {
+                    e.preventDefault();
+                    setStep(2);
+                  }
+                }}
+                maxLength={120}
                 autoFocus
               />
             </div>
@@ -276,6 +290,8 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
                 id="mc-comp"
                 placeholder="120000"
                 type="number"
+                min={0}
+                step={1000}
                 value={compTarget}
                 onChange={(e) => setCompTarget(e.target.value)}
               />
