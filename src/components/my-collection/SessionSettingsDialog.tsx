@@ -22,6 +22,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
+import { parseList } from "@/lib/mc-collection";
 import { useToast } from "@/hooks/use-toast";
 import { Archive } from "lucide-react";
 
@@ -90,19 +91,18 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
       toast({ title: "Session needs a name", variant: "destructive" });
       return;
     }
+    const compNumber = compTarget.trim() ? Number(compTarget.replace(/[$,\s]/g, "")) : null;
+    if (compNumber !== null && (!Number.isFinite(compNumber) || compNumber < 0)) {
+      toast({ title: "Target comp must be a positive number", variant: "destructive" });
+      return;
+    }
     setSaving(true);
     const targetProfile = {
       ...(session.target_profile ?? {}),
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: parseList(targetRolesText),
+      target_locations: parseList(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: compNumber,
       visa_status: visa,
     };
     const updates = {
