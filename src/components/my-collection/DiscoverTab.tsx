@@ -28,6 +28,7 @@ import {
   type AIJob,
 } from "@/lib/mc-ai-jobs";
 import AddJobManuallyDialog from "./AddJobManuallyDialog";
+import { dedupeJobs, jobKey, parseFitScore, safeExternalUrl, sortByFit } from "@/lib/mc-collection";
 
 // ── Persistence ─────────────────────────────────────────────────────────────
 // Discover state lives in sessionStorage so switching apps/tabs/refreshing the
@@ -128,6 +129,29 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   const [tailoringKey, setTailoringKey] = useState<string | null>(null);
   const [tailoringStatus, setTailoringStatus] = useState<JobStatus | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  const [savingKeys, setSavingKeys] = useState<Set<string>>(new Set());
+
+  // Mark results that are already on this session's board (saved in an
+  // earlier search, added manually, or saved before "Start over") so the
+  // user doesn't create duplicate cards.
+  const refreshBoardKeys = async () => {
+    const { data, error } = await (supabase as any)
+      .from("mc_tracked_jobs")
+      .select("company,job_title")
+      .eq("session_id", sessionId)
+      .is("deleted_at", null);
+    if (error || !data) return;
+    const keys = (data as { company: string; job_title: string }[]).map((r) => jobKey(r.company, r.job_title));
+    setSavedTitles((cur) => {
+      const next = new Set(cur);
+      keys.forEach((k) => next.add(k));
+      return next;
+    });
+  };
+  useEffect(() => {
+    void refreshBoardKeys();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
 
   // Ties every waitForJob/runOnLocalWorker call below to this component
   // instance's lifetime, so a tab switch that unmounts DiscoverTab (Radix
@@ -379,19 +403,23 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     }
 
     if (Array.isArray(parsed.jobs)) {
-      const jobs = (parsed.jobs as Record<string, unknown>[])
+      const rawJobs = (parsed.jobs as Record<string, unknown>[])
         .map((j) => ({
           title: String(j.title ?? "").trim(),
           company: String(j.company ?? "").trim(),
           location: j.location ? String(j.location) : undefined,
-          apply_url: j.apply_url ? String(j.apply_url) : undefined,
+          // AI output is untrusted (it's built from scraped pages), so only
+          // keep real http(s) links, never javascript:/data: URLs.
+          apply_url: safeExternalUrl(j.apply_url ? String(j.apply_url) : null) ?? undefined,
           summary: j.summary ? String(j.summary) : undefined,
-          fit_score: typeof j.fit_score === "number" ? j.fit_score : undefined,
+          fit_score: parseFitScore(j.fit_score),
           fit_reason: j.fit_reason ? String(j.fit_reason) : undefined,
         }))
         .filter((j) => j.title && j.company);
+      const jobs = sortByFit(dedupeJobs(rawJobs));
 
       setFoundJobs(jobs);
+      void refreshBoardKeys();
       setClarification(null);
       setActiveJobId(null);
       setActiveJobHistory([]);
@@ -419,8 +447,6 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   async function runSearch(history: ClarificationTurn[]) {
     setBusy(true);
     setProgress("queued");
-    setFoundJobs([]);
-    setClarification(null);
 
     try {
       const resumeMd = await loadResumeMd();
@@ -434,6 +460,9 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         return;
       }
 
+      // Only clear the previous results once we know a new search will run.
+      setFoundJobs([]);
+      setClarification(null);
       const prompt = buildPrompt(resumeMd, history);
 
       // Enqueue the job and persist its id immediately so a tab-switch
@@ -483,6 +512,21 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   }
 
   async function saveToBoard(job: FoundJob) {
+    const key = jobKey(job.company, job.title);
+    if (savedTitles.has(key) || savingKeys.has(key)) return;
+    setSavingKeys((s) => new Set(s).add(key));
+    try {
+      await insertTrackedJob(job, key);
+    } finally {
+      setSavingKeys((s) => {
+        const next = new Set(s);
+        next.delete(key);
+        return next;
+      });
+    }
+  }
+
+  async function insertTrackedJob(job: FoundJob, key: string) {
     const { data: userData } = await supabase.auth.getUser();
     if (!userData?.user) {
       toast({ title: "Not signed in", variant: "destructive" });
@@ -503,7 +547,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       toast({ title: "Couldn't save", description: error.message, variant: "destructive" });
       return;
     }
-    setSavedTitles((s) => new Set(s).add(`${job.company}::${job.title}`));
+    setSavedTitles((s) => new Set(s).add(key));
     toast({ title: "Saved to board", description: `${job.company} · ${job.title}` });
   }
 
@@ -514,7 +558,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
    * master resume directly from session settings.
    */
   async function tailorFromDiscover(job: FoundJob) {
-    const key = `${job.company}::${job.title}`;
+    const key = jobKey(job.company, job.title);
     if (!job.summary || !job.summary.trim()) {
       toast({
         title: "AI didn't return a job description",
@@ -551,8 +595,8 @@ export default function DiscoverTab({ sessionId, session }: Props) {
           .from("mc_tracked_jobs")
           .select("id")
           .eq("session_id", sessionId)
-          .eq("company", job.company)
-          .eq("job_title", job.title)
+          .ilike("company", job.company.replace(/[%_\\]/g, "\\$&"))
+          .ilike("job_title", job.title.replace(/[%_\\]/g, "\\$&"))
           .is("deleted_at", null)
           .order("created_at", { ascending: false })
           .limit(1)
@@ -667,6 +711,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     setActiveJobId(null);
     setActiveJobHistory([]);
     clearPersisted(sessionId);
+    void refreshBoardKeys();
   }
 
   // ── Render ──────────────────────────────────────────────────────────────
@@ -796,8 +841,9 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     foundJobs.length === 0 ? null : (
       <div className="space-y-2">
         {foundJobs.map((job, idx) => {
-          const key = `${job.company}::${job.title}`;
+          const key = jobKey(job.company, job.title);
           const isSaved = savedTitles.has(key);
+          const isSaving = savingKeys.has(key);
           return (
             <Card key={`${key}::${idx}`} className="p-4">
               <div className="flex items-start gap-3">
@@ -851,11 +897,17 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     size="sm"
                     variant={isSaved ? "outline" : "ghost"}
                     onClick={() => saveToBoard(job)}
-                    disabled={isSaved || tailoringKey === key}
+                    disabled={isSaved || isSaving || tailoringKey === key}
                     className="h-7 text-[11px]"
                   >
-                    {isSaved ? <BookmarkCheck className="w-3 h-3 mr-1" /> : <Bookmark className="w-3 h-3 mr-1" />}
-                    {isSaved ? "Saved" : "Save only"}
+                    {isSaving ? (
+                      <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                    ) : isSaved ? (
+                      <BookmarkCheck className="w-3 h-3 mr-1" />
+                    ) : (
+                      <Bookmark className="w-3 h-3 mr-1" />
+                    )}
+                    {isSaved ? "On board" : isSaving ? "Saving…" : "Save only"}
                   </Button>
                   {job.apply_url && (
                     <Button asChild size="sm" variant="outline" className="h-7 text-[11px]">
@@ -884,7 +936,10 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         open={addOpen}
         onClose={() => setAddOpen(false)}
         sessionId={sessionId}
-        onCreated={() => setAddOpen(false)}
+        onCreated={() => {
+          setAddOpen(false);
+          void refreshBoardKeys();
+        }}
       />
     </div>
   );
