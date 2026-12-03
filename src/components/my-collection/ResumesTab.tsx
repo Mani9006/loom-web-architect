@@ -21,6 +21,7 @@ import {
   DropdownMenuItem,
 } from "@/components/ui/dropdown-menu";
 import { FileText, Download, MoreVertical, Pencil, Loader2, Sparkles } from "lucide-react";
+import { preserveLinePrefix, safeFileName } from "@/lib/mc-collection";
 
 interface TailoredResume {
   id: string;
@@ -89,7 +90,8 @@ export default function ResumesTab({
   }, [focusResumeId, resumes, loading, toast]);
 
   async function deleteResume(id: string) {
-    if (!confirm("Delete this tailored resume?")) return;
+    const name = resumes.find((r) => r.id === id)?.name ?? "this tailored resume";
+    if (!confirm(`Delete "${name}"? This cannot be undone.`)) return;
     const { error } = await (supabase as any).from("mc_tailored_resumes").delete().eq("id", id);
     if (error) {
       toast({ title: "Delete failed", description: error.message, variant: "destructive" });
@@ -101,7 +103,8 @@ export default function ResumesTab({
       .from("mc_tracked_jobs")
       .update({ tailored_resume_id: null })
       .eq("tailored_resume_id", id);
-    load();
+    setResumes((arr) => arr.filter((r) => r.id !== id));
+    toast({ title: "Tailored resume deleted" });
   }
 
   async function commitRename() {
@@ -137,8 +140,8 @@ export default function ResumesTab({
       <Card className="p-8 text-center border-dashed">
         <FileText className="w-10 h-10 mx-auto text-muted-foreground/50 mb-3" />
         <p className="text-sm text-muted-foreground">
-          No tailored resumes yet. Save a job in Discover, then click "Tailor to job" to create one.
-          here.
+          No tailored resumes yet. Click "Tailor to job" on a Discover result or a Board card and the
+          tailored copy will appear here.
         </p>
       </Card>
     );
@@ -233,16 +236,24 @@ function downloadAsMarkdown(r: TailoredResume) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${r.name}.md`;
+  a.download = `${safeFileName(r.name)}.md`;
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  a.remove();
+  // Revoking synchronously can cancel the download in some browsers.
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function downloadAsPdf(r: TailoredResume, toast: ReturnType<typeof useToast>["toast"]) {
+  // Open the tab synchronously (inside the click) so popup blockers allow it,
+  // then point it at the rendered file once the server responds.
+  const popup = window.open("", "_blank");
+  toast({ title: "Preparing PDF…" });
   const { data, error } = await (supabase as any).functions.invoke("mc-render-resume", {
     body: { resume_id: r.id, format: "pdf" },
   });
   if (error || !data?.url) {
+    popup?.close();
     toast({
       title: "PDF export failed",
       description: error?.message ?? "The server didn't return a download URL.",
@@ -250,7 +261,12 @@ async function downloadAsPdf(r: TailoredResume, toast: ReturnType<typeof useToas
     });
     return;
   }
-  window.open(data.url, "_blank");
+  if (popup && !popup.closed) {
+    popup.opener = null;
+    popup.location.href = data.url;
+  } else {
+    window.open(data.url, "_blank", "noopener,noreferrer");
+  }
 }
 
 // Splits a line on **bold** markers into alternating plain/bold runs. Bold-ness
@@ -291,7 +307,7 @@ async function downloadAsDocx(r: TailoredResume, toast: ReturnType<typeof useToa
 
     const doc = new Document({ sections: [{ children }] });
     const blob = await Packer.toBlob(doc);
-    saveAs(blob, `${r.name}.docx`);
+    saveAs(blob, `${safeFileName(r.name)}.docx`);
   } catch (e) {
     toast({
       title: "DOCX export failed",
@@ -321,8 +337,19 @@ function CanvasEditor({
   const [aiBusy, setAiBusy] = useState(false);
   const [aiSuggestions, setAiSuggestions] = useState<string[]>([]);
   const [copied, setCopied] = useState(false);
+  const dirty = cv !== resume.cv_md || name.trim() !== resume.name;
+
+  function requestClose() {
+    if (saving) return;
+    if (dirty && !confirm("Discard your unsaved changes to this resume?")) return;
+    onClose();
+  }
 
   async function save() {
+    if (!name.trim()) {
+      toast({ title: "Give the resume a name first", variant: "destructive" });
+      return;
+    }
     setSaving(true);
     const { error } = await (supabase as any)
       .from("mc_tailored_resumes")
@@ -361,9 +388,11 @@ function CanvasEditor({
   function applySuggestion(text: string) {
     if (!selectedLine || !selectedRange) return;
     const { start, end } = selectedRange;
-    setCv((c) => c.slice(0, start) + text + c.slice(end));
-    setSelectedLine(text);
-    setSelectedRange({ start, end: start + text.length });
+    // Keep the original bullet / heading marker if the AI dropped it.
+    const next = preserveLinePrefix(cv.slice(start, end), text);
+    setCv((c) => c.slice(0, start) + next + c.slice(end));
+    setSelectedLine(next.trim());
+    setSelectedRange({ start, end: start + next.length });
     setAiSuggestions([]);
   }
 
@@ -378,11 +407,16 @@ function CanvasEditor({
   }
 
   return (
-    <Dialog open onOpenChange={(v) => !v && onClose()}>
+    <Dialog open onOpenChange={(v) => !v && requestClose()}>
       <DialogContent className="max-w-6xl h-[90vh] flex flex-col">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Input value={name} onChange={(e) => setName(e.target.value)} className="max-w-md font-medium" />
+            <Input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              aria-label="Resume name"
+              className="max-w-md font-medium"
+            />
             <Badge variant="outline" className="text-[10px]">Canvas</Badge>
           </DialogTitle>
         </DialogHeader>
@@ -493,10 +527,10 @@ function CanvasEditor({
         </div>
 
         <DialogFooter className="gap-2">
-          <Button variant="ghost" onClick={onClose} disabled={saving}>
+          <Button variant="ghost" onClick={requestClose} disabled={saving}>
             Cancel
           </Button>
-          <Button onClick={save} disabled={saving}>
+          <Button onClick={save} disabled={saving || !dirty || !name.trim()}>
             {saving ? "Saving…" : "Save"}
           </Button>
         </DialogFooter>

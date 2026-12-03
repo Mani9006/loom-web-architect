@@ -23,7 +23,10 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/hooks/use-toast";
+import { parseCommaList, parseCompTarget } from "@/lib/mc-collection";
 import { Archive } from "lucide-react";
+
+const NO_RESUME = "__none__";
 
 interface Resume {
   id: string;
@@ -80,7 +83,7 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
         .from("resumes")
         .select("id,title,updated_at")
         .order("updated_at", { ascending: false })
-        .limit(20);
+        .limit(50);
       setResumes((data as Resume[]) ?? []);
     })();
   }, [open, session]);
@@ -90,19 +93,17 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
       toast({ title: "Session needs a name", variant: "destructive" });
       return;
     }
+    if (compTarget.trim() && parseCompTarget(compTarget) === null) {
+      toast({ title: "Check the target comp", description: "Use a number like 120000 or 120k.", variant: "destructive" });
+      return;
+    }
     setSaving(true);
     const targetProfile = {
       ...(session.target_profile ?? {}),
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: parseCommaList(targetRolesText),
+      target_locations: parseCommaList(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: parseCompTarget(compTarget),
       visa_status: visa,
     };
     const updates = {
@@ -159,17 +160,23 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
               id="mc-set-name"
               value={name}
               onChange={(e) => setName(e.target.value)}
+              maxLength={120}
               disabled={saving}
             />
           </div>
 
           <div>
             <Label htmlFor="mc-set-resume">Master resume</Label>
-            <Select value={resumeId || ""} onValueChange={setResumeId} disabled={saving}>
+            <Select
+              value={resumeId || NO_RESUME}
+              onValueChange={(v) => setResumeId(v === NO_RESUME ? "" : v)}
+              disabled={saving}
+            >
               <SelectTrigger id="mc-set-resume">
                 <SelectValue placeholder="None, pick a resume" />
               </SelectTrigger>
               <SelectContent>
+                <SelectItem value={NO_RESUME}>None, use my most recent resume</SelectItem>
                 {resumes.map((r) => (
                   <SelectItem key={r.id} value={r.id}>
                     {r.title || "(untitled)"}
@@ -219,7 +226,8 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
             <Label htmlFor="mc-set-comp">Target total comp ($, optional)</Label>
             <Input
               id="mc-set-comp"
-              type="number"
+              inputMode="numeric"
+              placeholder="120000 or 120k"
               value={compTarget}
               onChange={(e) => setCompTarget(e.target.value)}
               disabled={saving}

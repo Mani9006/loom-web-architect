@@ -79,6 +79,21 @@ export default function TrashDialog({ open, onClose, sessionId, onRestored }: Pr
     onRestored();
   }
 
+  async function emptyTrash() {
+    if (items.length === 0) return;
+    if (!confirm(`Permanently delete all ${items.length} card${items.length === 1 ? "" : "s"} in the trash?\n\nThis cannot be undone.`)) return;
+    setBusyId("__all__");
+    const ids = items.map((j) => j.id);
+    const { error } = await (supabase as any).from("mc_tracked_jobs").delete().in("id", ids);
+    setBusyId(null);
+    if (error) {
+      toast({ title: "Couldn't empty trash", description: error.message, variant: "destructive" });
+      return;
+    }
+    setItems([]);
+    toast({ title: "Trash emptied" });
+  }
+
   async function deleteForever(id: string, label: string) {
     if (!confirm(`Permanently delete "${label}"?\n\nThis cannot be undone.`)) return;
     setBusyId(id);
@@ -119,7 +134,7 @@ export default function TrashDialog({ open, onClose, sessionId, onRestored }: Pr
               {items.map((job) => (
                 <div
                   key={job.id}
-                  className="flex items-center justify-between gap-3 border rounded-md p-3 text-[12px]"
+                  className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 border rounded-md p-3 text-[12px]"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="font-medium truncate">{job.job_title}</div>
@@ -142,7 +157,7 @@ export default function TrashDialog({ open, onClose, sessionId, onRestored }: Pr
                       size="sm"
                       variant="outline"
                       onClick={() => restore(job.id)}
-                      disabled={busyId === job.id}
+                      disabled={!!busyId}
                     >
                       <RotateCcw className="w-3.5 h-3.5 mr-1" /> Restore
                     </Button>
@@ -151,7 +166,9 @@ export default function TrashDialog({ open, onClose, sessionId, onRestored }: Pr
                       variant="ghost"
                       className="text-destructive hover:bg-destructive/10"
                       onClick={() => deleteForever(job.id, `${job.company} · ${job.job_title}`)}
-                      disabled={busyId === job.id}
+                      disabled={!!busyId}
+                      aria-label="Delete forever"
+                      title="Delete forever"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </Button>
@@ -162,7 +179,18 @@ export default function TrashDialog({ open, onClose, sessionId, onRestored }: Pr
           )}
         </div>
 
-        <DialogFooter>
+        <DialogFooter className="gap-2">
+          {items.length > 0 && (
+            <Button
+              variant="outline"
+              className="text-destructive"
+              onClick={emptyTrash}
+              disabled={!!busyId || loading}
+            >
+              <Trash2 className="w-3.5 h-3.5 mr-1" /> Empty trash
+            </Button>
+          )}
+          <div className="flex-1" />
           <Button variant="ghost" onClick={onClose} disabled={!!busyId}>
             Close
           </Button>

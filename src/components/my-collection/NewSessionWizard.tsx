@@ -16,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
+import { parseCommaList, parseCompTarget } from "@/lib/mc-collection";
 
 interface Resume {
   id: string;
@@ -28,6 +29,8 @@ interface Props {
   onClose: () => void;
   onCreated: (id: string) => void;
 }
+
+const NO_RESUME = "__none__";
 
 const DRAFT_KEY = "mc:new-session-wizard-draft:v1";
 
@@ -105,8 +108,11 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
         .from("resumes")
         .select("id,title,updated_at")
         .order("updated_at", { ascending: false })
-        .limit(20);
-      setResumes(data ?? []);
+        .limit(50);
+      const rows = data ?? [];
+      setResumes(rows);
+      // Drop a draft's resume selection if that resume no longer exists.
+      setResumeId((cur) => (cur && !rows.some((r) => r.id === cur) ? "" : cur));
     })();
   }, [open]);
 
@@ -148,6 +154,10 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
       toast({ title: "Session needs a name" });
       return;
     }
+    if (compTarget.trim() && parseCompTarget(compTarget) === null) {
+      toast({ title: "Check the target comp", description: "Use a number like 120000 or 120k.", variant: "destructive" });
+      return;
+    }
     setSubmitting(true);
 
     // Always include user_id explicitly. The RLS policy on mc_sessions is
@@ -166,16 +176,10 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
     }
 
     const targetProfile = {
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: parseCommaList(targetRolesText),
+      target_locations: parseCommaList(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: parseCompTarget(compTarget),
       visa_status: visa,
     };
 
@@ -219,16 +223,27 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
                 placeholder="e.g. ML Engineer, financial services"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && name.trim()) {
+                    e.preventDefault();
+                    setStep(2);
+                  }
+                }}
+                maxLength={120}
                 autoFocus
               />
             </div>
             <div>
               <Label htmlFor="mc-resume">Master resume (optional, can pick later)</Label>
-              <Select value={resumeId || ""} onValueChange={setResumeId}>
+              <Select
+                value={resumeId || NO_RESUME}
+                onValueChange={(v) => setResumeId(v === NO_RESUME ? "" : v)}
+              >
                 <SelectTrigger id="mc-resume">
                   <SelectValue placeholder="Choose a resume" />
                 </SelectTrigger>
                 <SelectContent>
+                  <SelectItem value={NO_RESUME}>None, use my most recent resume</SelectItem>
                   {resumes.map((r) => (
                     <SelectItem key={r.id} value={r.id}>
                       {r.title || "(untitled)"}
@@ -274,8 +289,8 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
               <Label htmlFor="mc-comp">Target total comp ($, optional)</Label>
               <Input
                 id="mc-comp"
-                placeholder="120000"
-                type="number"
+                placeholder="120000 or 120k"
+                inputMode="numeric"
                 value={compTarget}
                 onChange={(e) => setCompTarget(e.target.value)}
               />
