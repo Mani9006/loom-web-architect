@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
 import { Trash2 } from "lucide-react";
+import { toSafeHttpUrl } from "@/lib/mc-collection";
 
 export interface EditableTrackedJob {
   id: string;
@@ -69,12 +70,21 @@ export default function EditTrackedJobDialog({ open, onClose, job, onSaved, onDe
       });
       return;
     }
+    const safeUrl = applyUrl.trim() ? toSafeHttpUrl(applyUrl) : null;
+    if (applyUrl.trim() && !safeUrl) {
+      toast({
+        title: "Apply URL doesn't look right",
+        description: "Use a full web link like https://company.com/jobs/123, or leave it blank.",
+        variant: "destructive",
+      });
+      return;
+    }
     setSaving(true);
     const updates = {
       company: company.trim(),
       job_title: jobTitle.trim(),
       location: location.trim() || null,
-      apply_url: applyUrl.trim() || null,
+      apply_url: safeUrl,
       jd_md: jdMd.trim() || null,
       notes: notes.trim() || null,
     };
@@ -159,6 +169,9 @@ export default function EditTrackedJobDialog({ open, onClose, job, onSaved, onDe
               <Label htmlFor="mc-edit-url">Apply URL</Label>
               <Input
                 id="mc-edit-url"
+                type="url"
+                inputMode="url"
+                placeholder="https://company.com/jobs/123"
                 value={applyUrl}
                 onChange={(e) => setApplyUrl(e.target.value)}
                 disabled={saving}

@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
+import { jobIdentityKey, toSafeHttpUrl } from "@/lib/mc-collection";
 
 interface Props {
   open: boolean;
@@ -117,12 +118,36 @@ export default function AddJobManuallyDialog({ open, onClose, sessionId, onCreat
       });
       return;
     }
+    const safeUrl = applyUrl.trim() ? toSafeHttpUrl(applyUrl) : null;
+    if (applyUrl.trim() && !safeUrl) {
+      toast({
+        title: "Apply URL doesn't look right",
+        description: "Use a full web link like https://company.com/jobs/123, or leave it blank.",
+        variant: "destructive",
+      });
+      return;
+    }
     setSaving(true);
 
     const { data: userData, error: userErr } = await supabase.auth.getUser();
     if (userErr || !userData?.user) {
       setSaving(false);
       toast({ title: "Not signed in", variant: "destructive" });
+      return;
+    }
+
+    // Warn about duplicates instead of silently creating a second card.
+    const { data: existing } = await (supabase as any)
+      .from("mc_tracked_jobs")
+      .select("id,company,job_title")
+      .eq("session_id", sessionId)
+      .is("deleted_at", null)
+      .ilike("company", company.trim());
+    const dupe = ((existing as { company: string; job_title: string }[]) ?? []).some(
+      (r) => jobIdentityKey(r.company, r.job_title) === jobIdentityKey(company, jobTitle),
+    );
+    if (dupe && !confirm(`"${company.trim()} · ${jobTitle.trim()}" is already on this board. Add it again anyway?`)) {
+      setSaving(false);
       return;
     }
 
@@ -135,7 +160,7 @@ export default function AddJobManuallyDialog({ open, onClose, sessionId, onCreat
         job_title: jobTitle.trim(),
         company: company.trim(),
         location: location.trim() || null,
-        apply_url: applyUrl.trim() || null,
+        apply_url: safeUrl,
         jd_md: jdMd.trim() || null,
         status: "saved",
       })
@@ -222,6 +247,8 @@ export default function AddJobManuallyDialog({ open, onClose, sessionId, onCreat
               <Input
                 id="mc-add-url"
                 placeholder="https://stripe.com/jobs/..."
+                type="url"
+                inputMode="url"
                 value={applyUrl}
                 onChange={(e) => setApplyUrl(e.target.value)}
               />
