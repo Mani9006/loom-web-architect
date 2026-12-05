@@ -28,6 +28,7 @@ import {
   type AIJob,
 } from "@/lib/mc-ai-jobs";
 import AddJobManuallyDialog from "./AddJobManuallyDialog";
+import { jobKey, safeExternalUrl } from "@/lib/mc-collection";
 
 // ── Persistence ─────────────────────────────────────────────────────────────
 // Discover state lives in sessionStorage so switching apps/tabs/refreshing the
@@ -128,6 +129,29 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   const [tailoringKey, setTailoringKey] = useState<string | null>(null);
   const [tailoringStatus, setTailoringStatus] = useState<JobStatus | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+
+  // Mark results that are already on this session's board (from an earlier
+  // search, a manual add, or another tab) so the user doesn't save duplicates.
+  async function syncSavedFromBoard() {
+    const { data, error } = await (supabase as any)
+      .from("mc_tracked_jobs")
+      .select("company,job_title")
+      .eq("session_id", sessionId)
+      .is("deleted_at", null);
+    if (error || !Array.isArray(data)) return;
+    const keys = (data as { company: string; job_title: string }[]).map((r) => jobKey(r.company, r.job_title));
+    setSavedTitles((prev) => {
+      const next = new Set(prev);
+      for (const k of keys) next.add(k);
+      return next;
+    });
+  }
+
+  useEffect(() => {
+    void syncSavedFromBoard();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
 
   // Ties every waitForJob/runOnLocalWorker call below to this component
   // instance's lifetime, so a tab switch that unmounts DiscoverTab (Radix
@@ -379,17 +403,33 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     }
 
     if (Array.isArray(parsed.jobs)) {
-      const jobs = (parsed.jobs as Record<string, unknown>[])
-        .map((j) => ({
-          title: String(j.title ?? "").trim(),
-          company: String(j.company ?? "").trim(),
-          location: j.location ? String(j.location) : undefined,
-          apply_url: j.apply_url ? String(j.apply_url) : undefined,
-          summary: j.summary ? String(j.summary) : undefined,
-          fit_score: typeof j.fit_score === "number" ? j.fit_score : undefined,
-          fit_reason: j.fit_reason ? String(j.fit_reason) : undefined,
-        }))
-        .filter((j) => j.title && j.company);
+      const seen = new Set<string>();
+      const jobs = (parsed.jobs as unknown[])
+        .filter((j): j is Record<string, unknown> => !!j && typeof j === "object")
+        .map((j) => {
+          const fit = typeof j.fit_score === "number" ? j.fit_score : Number(j.fit_score);
+          return {
+            title: String(j.title ?? "").trim(),
+            company: String(j.company ?? "").trim(),
+            location: j.location ? String(j.location) : undefined,
+            // AI output is untrusted: only keep http(s) links so a
+            // `javascript:` URL can never end up in an href.
+            apply_url: safeExternalUrl(j.apply_url ? String(j.apply_url) : null) ?? undefined,
+            summary: j.summary ? String(j.summary) : undefined,
+            fit_score: Number.isFinite(fit) ? Math.round(fit) : undefined,
+            fit_reason: j.fit_reason ? String(j.fit_reason) : undefined,
+          };
+        })
+        .filter((j) => {
+          if (!j.title || !j.company) return false;
+          const k = jobKey(j.company, j.title);
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        })
+        // Strongest fits first; stable for equal scores.
+        .sort((a, b) => (b.fit_score ?? 0) - (a.fit_score ?? 0));
+      void syncSavedFromBoard();
 
       setFoundJobs(jobs);
       setClarification(null);
@@ -483,6 +523,17 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   }
 
   async function saveToBoard(job: FoundJob) {
+    const key = jobKey(job.company, job.title);
+    if (savingKey === key || savedTitles.has(key)) return;
+    setSavingKey(key);
+    try {
+      await insertSavedJob(job, key);
+    } finally {
+      setSavingKey(null);
+    }
+  }
+
+  async function insertSavedJob(job: FoundJob, key: string) {
     const { data: userData } = await supabase.auth.getUser();
     if (!userData?.user) {
       toast({ title: "Not signed in", variant: "destructive" });
@@ -495,7 +546,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       job_title: job.title,
       company: job.company,
       location: job.location ?? null,
-      apply_url: job.apply_url ?? null,
+      apply_url: safeExternalUrl(job.apply_url) ?? null,
       jd_md: job.summary ?? null,
       status: "saved",
     });
@@ -503,7 +554,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       toast({ title: "Couldn't save", description: error.message, variant: "destructive" });
       return;
     }
-    setSavedTitles((s) => new Set(s).add(`${job.company}::${job.title}`));
+    setSavedTitles((s) => new Set(s).add(key));
     toast({ title: "Saved to board", description: `${job.company} · ${job.title}` });
   }
 
@@ -514,7 +565,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
    * master resume directly from session settings.
    */
   async function tailorFromDiscover(job: FoundJob) {
-    const key = `${job.company}::${job.title}`;
+    const key = jobKey(job.company, job.title);
     if (!job.summary || !job.summary.trim()) {
       toast({
         title: "AI didn't return a job description",
@@ -546,18 +597,19 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       }
       let trackedJobId: string | null = null;
       if (savedTitles.has(key)) {
-        // Already saved, find the existing row.
+        // Already saved, find the existing row. Match on the normalised key
+        // (not exact strings) so case/spacing differences between the AI
+        // result and the saved card don't create a duplicate.
         const { data: existing } = await (supabase as any)
           .from("mc_tracked_jobs")
-          .select("id")
+          .select("id,company,job_title")
           .eq("session_id", sessionId)
-          .eq("company", job.company)
-          .eq("job_title", job.title)
           .is("deleted_at", null)
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
-        trackedJobId = existing?.id ?? null;
+          .order("created_at", { ascending: false });
+        const match = ((existing ?? []) as { id: string; company: string; job_title: string }[]).find(
+          (r) => jobKey(r.company, r.job_title) === key,
+        );
+        trackedJobId = match?.id ?? null;
       }
       if (!trackedJobId) {
         const { data: tracked, error: trackErr } = await (supabase as any)
@@ -569,7 +621,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
             job_title: job.title,
             company: job.company,
             location: job.location ?? null,
-            apply_url: job.apply_url ?? null,
+            apply_url: safeExternalUrl(job.apply_url) ?? null,
             jd_md: job.summary,
             status: "saved",
           })
@@ -667,6 +719,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     setActiveJobId(null);
     setActiveJobHistory([]);
     clearPersisted(sessionId);
+    void syncSavedFromBoard();
   }
 
   // ── Render ──────────────────────────────────────────────────────────────
@@ -796,8 +849,9 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     foundJobs.length === 0 ? null : (
       <div className="space-y-2">
         {foundJobs.map((job, idx) => {
-          const key = `${job.company}::${job.title}`;
+          const key = jobKey(job.company, job.title);
           const isSaved = savedTitles.has(key);
+          const applyUrl = safeExternalUrl(job.apply_url);
           return (
             <Card key={`${key}::${idx}`} className="p-4">
               <div className="flex items-start gap-3">
@@ -851,15 +905,15 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     size="sm"
                     variant={isSaved ? "outline" : "ghost"}
                     onClick={() => saveToBoard(job)}
-                    disabled={isSaved || tailoringKey === key}
+                    disabled={isSaved || savingKey === key || tailoringKey === key}
                     className="h-7 text-[11px]"
                   >
                     {isSaved ? <BookmarkCheck className="w-3 h-3 mr-1" /> : <Bookmark className="w-3 h-3 mr-1" />}
                     {isSaved ? "Saved" : "Save only"}
                   </Button>
-                  {job.apply_url && (
+                  {applyUrl && (
                     <Button asChild size="sm" variant="outline" className="h-7 text-[11px]">
-                      <a href={job.apply_url} target="_blank" rel="noopener noreferrer">
+                      <a href={applyUrl} target="_blank" rel="noopener noreferrer">
                         <ExternalLink className="w-3 h-3 mr-1" /> Open
                       </a>
                     </Button>
@@ -884,7 +938,10 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         open={addOpen}
         onClose={() => setAddOpen(false)}
         sessionId={sessionId}
-        onCreated={() => setAddOpen(false)}
+        onCreated={() => {
+          setAddOpen(false);
+          void syncSavedFromBoard();
+        }}
       />
     </div>
   );

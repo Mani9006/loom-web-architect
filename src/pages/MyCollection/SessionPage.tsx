@@ -16,6 +16,11 @@ import TrashDialog from "@/components/my-collection/TrashDialog";
 import ApplicationInboxTab from "@/components/my-collection/ApplicationInboxTab";
 import { toUserFacingError } from "@/lib/user-facing-error";
 
+const TABS = ["discover", "resumes", "board", "inbox", "stats"] as const;
+type SessionTab = (typeof TABS)[number];
+const isSessionTab = (v: string | null | undefined): v is SessionTab =>
+  !!v && (TABS as readonly string[]).includes(v);
+
 interface MCSession {
   id: string;
   name: string;
@@ -36,14 +41,16 @@ export default function SessionPage() {
   const [tab, setTab] = useState<string>(() => {
     // A ?tab= query param (e.g. from BoardTab's "View tailored resume" link)
     // takes priority so deep links land on the right tab.
+    // Unknown values (typos, stale links) fall through so the page never
+    // renders an empty tab panel.
     const fromQuery = searchParams.get("tab");
-    if (fromQuery) return fromQuery;
+    if (isSessionTab(fromQuery)) return fromQuery;
     // Otherwise restore the active tab on remount (tab switches, browser
     // back/forward) so a tab-app switch doesn't reset the user to "discover".
     if (typeof window === "undefined") return "discover";
     try {
       const stored = sessionStorage.getItem(`mc:active-tab:${window.location.pathname}`);
-      return stored || "discover";
+      return isSessionTab(stored) ? stored : "discover";
     } catch {
       return "discover";
     }
@@ -68,7 +75,7 @@ export default function SessionPage() {
   // mount via useState's initializer.
   useEffect(() => {
     const fromQuery = searchParams.get("tab");
-    if (fromQuery && fromQuery !== tab) setTab(fromQuery);
+    if (isSessionTab(fromQuery) && fromQuery !== tab) setTab(fromQuery);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
 
@@ -142,9 +149,9 @@ export default function SessionPage() {
           </Link>
         </Button>
       </div>
-      <div className="flex items-center justify-between mb-5">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{session.name}</h1>
+      <div className="flex flex-wrap items-start justify-between gap-3 mb-5">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-semibold tracking-tight break-words">{session.name}</h1>
           <p className="text-xs text-muted-foreground mt-1">Job discovery, tailored resumes, applications, and replies in one workspace.</p>
         </div>
         <div className="flex items-center gap-2">
@@ -158,6 +165,13 @@ export default function SessionPage() {
         </div>
       </div>
 
+      {session.status === "archived" && (
+        <div className="mb-4 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
+          This session is archived. You can still browse it; reactivate it from My Collection to keep
+          searching.
+        </div>
+      )}
+
       <Tabs
         value={tab}
         onValueChange={(v) => {
@@ -168,21 +182,21 @@ export default function SessionPage() {
           if (searchParams.toString()) setSearchParams({}, { replace: true });
         }}
       >
-        <TabsList className="grid h-auto w-full max-w-3xl grid-cols-5">
+        <TabsList className="grid h-auto w-full max-w-3xl grid-cols-5 overflow-x-auto">
           <TabsTrigger value="discover" className="gap-2">
-            <Search className="w-4 h-4" /> Discover
+            <Search className="w-4 h-4" /> <span className="sr-only sm:not-sr-only">Discover</span>
           </TabsTrigger>
           <TabsTrigger value="resumes" className="gap-2">
-            <FileText className="w-4 h-4" /> Resumes
+            <FileText className="w-4 h-4" /> <span className="sr-only sm:not-sr-only">Resumes</span>
           </TabsTrigger>
           <TabsTrigger value="board" className="gap-2">
-            <Columns3 className="w-4 h-4" /> Board
+            <Columns3 className="w-4 h-4" /> <span className="sr-only sm:not-sr-only">Board</span>
           </TabsTrigger>
           <TabsTrigger value="inbox" className="gap-2">
-            <Inbox className="w-4 h-4" /> Inbox
+            <Inbox className="w-4 h-4" /> <span className="sr-only sm:not-sr-only">Inbox</span>
           </TabsTrigger>
           <TabsTrigger value="stats" className="gap-2">
-            <BarChart3 className="w-4 h-4" /> Stats
+            <BarChart3 className="w-4 h-4" /> <span className="sr-only sm:not-sr-only">Stats</span>
           </TabsTrigger>
         </TabsList>
 
