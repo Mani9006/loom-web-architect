@@ -3,6 +3,20 @@ import { Card } from "@/components/ui/card";
 import { BarChart3, Briefcase, FileText, Star } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
+import { computeCollectionStats, TRACKED_STATUSES } from "@/lib/my-collection";
+
+const STATUS_LABELS: Record<string, string> = {
+  discovered: "Discovered",
+  saved: "Saved",
+  applied: "Applied",
+  viewed: "Viewed",
+  interview: "Interview",
+  take_home: "Take-home",
+  offer: "Offer",
+  hold: "Hold",
+  rejected: "Rejected",
+  withdrawn: "Withdrawn",
+};
 
 interface StatusCounts {
   total: number;
@@ -12,6 +26,7 @@ interface StatusCounts {
   offer: number;
   rejected: number;
   resumes: number;
+  byStatus: Record<string, number>;
 }
 
 const EMPTY_COUNTS: StatusCounts = {
@@ -22,6 +37,7 @@ const EMPTY_COUNTS: StatusCounts = {
   offer: 0,
   rejected: 0,
   resumes: 0,
+  byStatus: {},
 };
 
 export default function StatsTab({ sessionId }: { sessionId: string }) {
@@ -37,7 +53,7 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
         const [jobsResult, resumesResult] = await Promise.all([
           (supabase as any)
             .from("mc_tracked_jobs")
-            .select("status")
+            .select("status,applied_at")
             .eq("session_id", sessionId)
             .is("deleted_at", null),
           (supabase as any)
@@ -51,17 +67,23 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
         if (jobsResult.error) throw new Error(jobsResult.error.message);
         if (resumesResult.error) throw new Error(resumesResult.error.message);
 
-        const rows: { status: string }[] = jobsResult.data ?? [];
-        const tally = (s: string) => rows.filter((r) => r.status === s).length;
-
+        const rows: { status: string; applied_at: string | null }[] = jobsResult.data ?? [];
+        // "Applied" counts every card that has been applied to, including
+        // those now in interview/offer/rejected, so the response rate is a
+        // real ratio (it used to exceed 100% once cards moved past Applied).
+        const stats = computeCollectionStats(rows);
         setCounts({
-          total: rows.length,
-          saved: tally("saved"),
-          applied: tally("applied"),
-          interview: tally("interview") + tally("take_home"),
-          offer: tally("offer"),
-          rejected: tally("rejected"),
+          total: stats.total,
+          saved: stats.saved,
+          applied: stats.applied,
+          interview: stats.interviews,
+          offer: stats.offers,
+          rejected: stats.rejected,
           resumes: resumesResult.count ?? 0,
+          byStatus: rows.reduce<Record<string, number>>((acc, r) => {
+            acc[r.status] = (acc[r.status] ?? 0) + 1;
+            return acc;
+          }, {}),
         });
       } catch (e) {
         if (cancelled) return;
@@ -80,9 +102,7 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
   }, [sessionId]);
 
   const responseRate =
-    counts.applied > 0
-      ? Math.round(((counts.interview + counts.offer) / counts.applied) * 100)
-      : null;
+    counts.applied > 0 ? Math.min(100, Math.round((counts.interview / counts.applied) * 100)) : null;
 
   return (
     <div className="space-y-4">
@@ -123,7 +143,7 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
           />
           {responseRate !== null && (
             <StatCard
-              label="Response rate"
+              label="Interview rate"
               value={`${responseRate}%`}
               icon={<BarChart3 className="w-4 h-4 text-amber-500" />}
             />
@@ -131,12 +151,33 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
         </div>
       )}
 
-      <Card className="p-6 text-center border-dashed">
-        <BarChart3 className="w-10 h-10 mx-auto text-muted-foreground/50 mb-3" />
-        <p className="text-sm text-muted-foreground max-w-md mx-auto">
-          Detailed charts (days-to-interview, top companies, AI tokens used) coming in a future update.
-        </p>
-      </Card>
+      {!loading && counts.total > 0 ? (
+        <Card className="p-5">
+          <h3 className="text-sm font-medium mb-4">Pipeline by column</h3>
+          <ul className="space-y-2">
+            {TRACKED_STATUSES.filter((st) => (counts.byStatus[st] ?? 0) > 0).map((st) => {
+              const n = counts.byStatus[st] ?? 0;
+              const pct = Math.max(2, Math.round((n / counts.total) * 100));
+              return (
+                <li key={st} className="grid grid-cols-[6.5rem_1fr_2.5rem] items-center gap-3 text-xs">
+                  <span className="text-muted-foreground">{STATUS_LABELS[st] ?? st}</span>
+                  <span className="h-2 rounded-full bg-muted overflow-hidden" aria-hidden="true">
+                    <span className="block h-full rounded-full bg-primary/70" style={{ width: `${pct}%` }} />
+                  </span>
+                  <span className="text-right font-medium tabular-nums">{n}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </Card>
+      ) : !loading ? (
+        <Card className="p-6 text-center border-dashed">
+          <BarChart3 className="w-10 h-10 mx-auto text-muted-foreground/50 mb-3" />
+          <p className="text-sm text-muted-foreground max-w-md mx-auto">
+            Save jobs to the Board and move them through the columns to see your pipeline here.
+          </p>
+        </Card>
+      ) : null}
     </div>
   );
 }

@@ -20,7 +20,8 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
 } from "@/components/ui/dropdown-menu";
-import { FileText, Download, MoreVertical, Pencil, Loader2, Sparkles } from "lucide-react";
+import { FileText, Download, MoreVertical, Pencil, Loader2, Sparkles, Search } from "lucide-react";
+import { applyLineRewrite, safeFileName, splitBulletPrefix } from "@/lib/my-collection";
 
 interface TailoredResume {
   id: string;
@@ -52,6 +53,7 @@ export default function ResumesTab({
   const [renaming, setRenaming] = useState<TailoredResume | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const focusHandled = useRef(false);
+  const [query, setQuery] = useState("");
 
   async function load() {
     setLoading(true);
@@ -70,6 +72,7 @@ export default function ResumesTab({
 
   useEffect(() => {
     load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
   // Open the deep-linked resume's editor once, as soon as it's in the loaded list.
@@ -88,20 +91,17 @@ export default function ResumesTab({
     }
   }, [focusResumeId, resumes, loading, toast]);
 
-  async function deleteResume(id: string) {
-    if (!confirm("Delete this tailored resume?")) return;
-    const { error } = await (supabase as any).from("mc_tailored_resumes").delete().eq("id", id);
+  async function deleteResume(r: TailoredResume) {
+    if (!confirm(`Delete "${r.name}"?\n\nThis cannot be undone.`)) return;
+    // Board cards that pointed at this resume are unlinked by the
+    // ON DELETE SET NULL foreign key on mc_tracked_jobs.tailored_resume_id.
+    const { error } = await (supabase as any).from("mc_tailored_resumes").delete().eq("id", r.id);
     if (error) {
       toast({ title: "Delete failed", description: error.message, variant: "destructive" });
       return;
     }
-    // Unlink from any board card that pointed at this resume so "View
-    // tailored resume" doesn't dead-end on a card that still thinks it has one.
-    await (supabase as any)
-      .from("mc_tracked_jobs")
-      .update({ tailored_resume_id: null })
-      .eq("tailored_resume_id", id);
-    load();
+    setResumes((arr) => arr.filter((x) => x.id !== r.id));
+    toast({ title: "Resume deleted" });
   }
 
   async function commitRename() {
@@ -137,17 +137,35 @@ export default function ResumesTab({
       <Card className="p-8 text-center border-dashed">
         <FileText className="w-10 h-10 mx-auto text-muted-foreground/50 mb-3" />
         <p className="text-sm text-muted-foreground">
-          No tailored resumes yet. Save a job in Discover, then click "Tailor to job" to create one.
-          here.
+          No tailored resumes yet. Save a job in Discover or on the Board, then click "Tailor to job"
+          to create one here.
         </p>
       </Card>
     );
   }
 
+  const q = query.trim().toLowerCase();
+  const visible = q ? resumes.filter((r) => r.name.toLowerCase().includes(q)) : resumes;
+
   return (
     <>
+      {resumes.length > 5 && (
+        <div className="relative mb-3 w-full sm:w-72">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search tailored resumes"
+            aria-label="Search tailored resumes"
+            className="h-8 pl-8 text-xs"
+          />
+        </div>
+      )}
+      {q && visible.length === 0 && (
+        <p className="py-6 text-center text-sm text-muted-foreground">No resumes match “{query.trim()}”.</p>
+      )}
       <div className="space-y-2">
-        {resumes.map((r) => (
+        {visible.map((r) => (
           <Card key={r.id} className="p-3 flex items-center gap-3">
             <FileText className="w-4 h-4 text-muted-foreground shrink-0" />
             <div className="flex-1 min-w-0">
@@ -164,7 +182,7 @@ export default function ResumesTab({
             </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button size="icon" variant="ghost" className="h-7 w-7">
+                <Button size="icon" variant="ghost" className="h-7 w-7" aria-label={`More actions for ${r.name}`}>
                   <MoreVertical className="w-4 h-4" />
                 </Button>
               </DropdownMenuTrigger>
@@ -186,7 +204,7 @@ export default function ResumesTab({
                 <DropdownMenuItem onClick={() => downloadAsDocx(r, toast)}>
                   <Download className="w-3.5 h-3.5 mr-2" /> Download .docx
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => deleteResume(r.id)} className="text-destructive">
+                <DropdownMenuItem onClick={() => deleteResume(r)} className="text-destructive">
                   Delete
                 </DropdownMenuItem>
               </DropdownMenuContent>
@@ -229,20 +247,27 @@ export default function ResumesTab({
 }
 
 function downloadAsMarkdown(r: TailoredResume) {
-  const blob = new Blob([r.cv_md], { type: "text/markdown" });
+  const blob = new Blob([r.cv_md], { type: "text/markdown;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${r.name}.md`;
+  a.download = `${safeFileName(r.name)}.md`;
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  a.remove();
+  // Revoking synchronously can cancel the download in some browsers.
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function downloadAsPdf(r: TailoredResume, toast: ReturnType<typeof useToast>["toast"]) {
+  // Open the tab synchronously (inside the click) so popup blockers allow it,
+  // then point it at the file once the server returns a URL.
+  const popup = window.open("", "_blank");
   const { data, error } = await (supabase as any).functions.invoke("mc-render-resume", {
     body: { resume_id: r.id, format: "pdf" },
   });
   if (error || !data?.url) {
+    popup?.close();
     toast({
       title: "PDF export failed",
       description: error?.message ?? "The server didn't return a download URL.",
@@ -250,7 +275,12 @@ async function downloadAsPdf(r: TailoredResume, toast: ReturnType<typeof useToas
     });
     return;
   }
-  window.open(data.url, "_blank");
+  if (popup) {
+    popup.opener = null;
+    popup.location.href = data.url;
+  } else {
+    window.open(data.url, "_blank", "noopener");
+  }
 }
 
 // Splits a line on **bold** markers into alternating plain/bold runs. Bold-ness
@@ -291,7 +321,7 @@ async function downloadAsDocx(r: TailoredResume, toast: ReturnType<typeof useToa
 
     const doc = new Document({ sections: [{ children }] });
     const blob = await Packer.toBlob(doc);
-    saveAs(blob, `${r.name}.docx`);
+    saveAs(blob, `${safeFileName(r.name)}.docx`);
   } catch (e) {
     toast({
       title: "DOCX export failed",
@@ -322,7 +352,22 @@ function CanvasEditor({
   const [aiSuggestions, setAiSuggestions] = useState<string[]>([]);
   const [copied, setCopied] = useState(false);
 
+  const dirty = name.trim() !== resume.name || cv !== resume.cv_md;
+
+  function requestClose() {
+    if (dirty && !confirm("Discard your unsaved changes to this resume?")) return;
+    onClose();
+  }
+
   async function save() {
+    if (!name.trim()) {
+      toast({ title: "Resume needs a name", variant: "destructive" });
+      return;
+    }
+    if (!cv.trim()) {
+      toast({ title: "Resume can't be empty", variant: "destructive" });
+      return;
+    }
     setSaving(true);
     const { error } = await (supabase as any)
       .from("mc_tailored_resumes")
@@ -342,11 +387,20 @@ function CanvasEditor({
     setAiBusy(true);
     setAiSuggestions([]);
     try {
+      // enhance-bullet expects `bullet`; send the line without its list
+      // marker so the AI rewrites the sentence, not the markdown.
+      const { text } = splitBulletPrefix(selectedLine);
       const { data, error } = await (supabase as any).functions.invoke("enhance-bullet", {
-        body: { line: selectedLine, mode, context: { full_resume: cv } },
+        body: { bullet: text, mode },
       });
       if (error) throw error;
-      setAiSuggestions(data?.suggestions ?? []);
+      const suggestions: string[] = Array.isArray(data?.suggestions)
+        ? data.suggestions.map(String).filter((s: string) => s.trim())
+        : [];
+      if (suggestions.length === 0) {
+        toast({ title: "No suggestions this time", description: "Try a different line or mode." });
+      }
+      setAiSuggestions(suggestions);
     } catch (e) {
       toast({
         title: "AI rewrite failed",
@@ -361,9 +415,11 @@ function CanvasEditor({
   function applySuggestion(text: string) {
     if (!selectedLine || !selectedRange) return;
     const { start, end } = selectedRange;
-    setCv((c) => c.slice(0, start) + text + c.slice(end));
-    setSelectedLine(text);
-    setSelectedRange({ start, end: start + text.length });
+    const original = cv.slice(start, end);
+    const replacement = applyLineRewrite(original, text);
+    setCv((c) => c.slice(0, start) + replacement + c.slice(end));
+    setSelectedLine(replacement.trim());
+    setSelectedRange({ start, end: start + replacement.length });
     setAiSuggestions([]);
   }
 
@@ -378,11 +434,17 @@ function CanvasEditor({
   }
 
   return (
-    <Dialog open onOpenChange={(v) => !v && onClose()}>
+    <Dialog open onOpenChange={(v) => !v && !saving && requestClose()}>
       <DialogContent className="max-w-6xl h-[90vh] flex flex-col">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Input value={name} onChange={(e) => setName(e.target.value)} className="max-w-md font-medium" />
+            <Input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="max-w-md font-medium"
+              aria-label="Resume name"
+              maxLength={160}
+            />
             <Badge variant="outline" className="text-[10px]">Canvas</Badge>
           </DialogTitle>
         </DialogHeader>
@@ -408,13 +470,15 @@ function CanvasEditor({
               onSelect={(e) => {
                 const el = e.currentTarget;
                 const start = el.selectionStart ?? 0;
-                const end = el.selectionEnd ?? start;
-                const text = cv.slice(0, end);
-                const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+                const lineStart = start === 0 ? 0 : cv.lastIndexOf("\n", start - 1) + 1;
                 const lineEndOff = cv.indexOf("\n", start);
                 const lineEnd = lineEndOff === -1 ? cv.length : lineEndOff;
                 const line = cv.slice(lineStart, lineEnd).trim();
-                if (line.length > 5 && line !== selectedLine) {
+                // Compare positions, not text: two identical lines (e.g. a
+                // repeated bullet) must still retarget the replacement range.
+                const sameRange = selectedRange?.start === lineStart && selectedRange?.end === lineEnd;
+                if (line.length > 5 && !sameRange) {
+                  setAiSuggestions([]);
                   setSelectedLine(line);
                   setSelectedRange({ start: lineStart, end: lineEnd });
                 }
@@ -493,10 +557,10 @@ function CanvasEditor({
         </div>
 
         <DialogFooter className="gap-2">
-          <Button variant="ghost" onClick={onClose} disabled={saving}>
+          <Button variant="ghost" onClick={requestClose} disabled={saving}>
             Cancel
           </Button>
-          <Button onClick={save} disabled={saving}>
+          <Button onClick={save} disabled={saving || !dirty}>
             {saving ? "Saving…" : "Save"}
           </Button>
         </DialogFooter>
