@@ -24,6 +24,10 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/hooks/use-toast";
 import { Archive } from "lucide-react";
+import { parseCompTarget, parseList } from "@/lib/mc-collection";
+
+/** Radix Select can't use "" as an item value, so "no master resume" gets a sentinel. */
+const NO_RESUME = "__none__";
 
 interface Resume {
   id: string;
@@ -81,7 +85,19 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
         .select("id,title,updated_at")
         .order("updated_at", { ascending: false })
         .limit(20);
-      setResumes((data as Resume[]) ?? []);
+      let list = (data as Resume[]) ?? [];
+      // The pinned master resume may be older than the 20 most recent; fetch
+      // it explicitly so the Select doesn't render blank for it.
+      const pinned = session.master_resume_id;
+      if (pinned && !list.some((r) => r.id === pinned)) {
+        const { data: pinnedRow } = await supabase
+          .from("resumes")
+          .select("id,title,updated_at")
+          .eq("id", pinned)
+          .maybeSingle();
+        if (pinnedRow) list = [pinnedRow as Resume, ...list];
+      }
+      setResumes(list);
     })();
   }, [open, session]);
 
@@ -93,16 +109,10 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
     setSaving(true);
     const targetProfile = {
       ...(session.target_profile ?? {}),
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: parseList(targetRolesText),
+      target_locations: parseList(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: parseCompTarget(compTarget),
       visa_status: visa,
     };
     const updates = {
@@ -165,11 +175,16 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
 
           <div>
             <Label htmlFor="mc-set-resume">Master resume</Label>
-            <Select value={resumeId || ""} onValueChange={setResumeId} disabled={saving}>
+            <Select
+              value={resumeId || NO_RESUME}
+              onValueChange={(v) => setResumeId(v === NO_RESUME ? "" : v)}
+              disabled={saving}
+            >
               <SelectTrigger id="mc-set-resume">
                 <SelectValue placeholder="None, pick a resume" />
               </SelectTrigger>
               <SelectContent>
+                <SelectItem value={NO_RESUME}>None (use my most recent resume)</SelectItem>
                 {resumes.map((r) => (
                   <SelectItem key={r.id} value={r.id}>
                     {r.title || "(untitled)"}
