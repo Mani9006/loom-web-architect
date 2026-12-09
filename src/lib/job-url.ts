@@ -156,3 +156,31 @@ export function resolveJobUrl(
   // Otherwise, trust the URL (could be a company ATS we don't recognize)
   return { url, isFallback: false, label: "Apply" };
 }
+
+/**
+ * Normalizes a user- or AI-supplied link into a safe absolute http(s) URL
+ * suitable for an `href`. Bare domains ("stripe.com/jobs/1") get an
+ * https:// prefix. Anything with a non-http scheme (javascript:, data:,
+ * vbscript:, file:, ...) or that fails to parse returns null, so callers
+ * never render a script-executing link.
+ */
+export function toSafeHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  // Browsers ignore tabs/newlines/control chars inside a scheme
+  // ("java\tscript:"), so check the scheme with those removed.
+  // eslint-disable-next-line no-control-regex
+  const compact = trimmed.replace(/[\s\u0000-\u001f\u007f]/g, "");
+  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(compact);
+  if (hasScheme && !/^https?:\/\//i.test(compact)) return null;
+  const candidate = hasScheme ? trimmed : `https://${trimmed.replace(/^\/+/, "")}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname || !parsed.hostname.includes(".")) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
