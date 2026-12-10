@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { safeExternalUrl } from "@/lib/mc-pipeline";
 import { supabase } from "@/integrations/supabase/client";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -125,8 +126,11 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   const [activeJobHistory, setActiveJobHistory] = useState<ClarificationTurn[]>(
     initial.current?.activeJobHistory ?? [],
   );
-  const [tailoringKey, setTailoringKey] = useState<string | null>(null);
-  const [tailoringStatus, setTailoringStatus] = useState<JobStatus | null>(null);
+  // Several tailors can run at once (each takes minutes), so track status per job key.
+  const [tailoring, setTailoring] = useState<Record<string, JobStatus | null>>({});
+  const [savingKeys, setSavingKeys] = useState<Set<string>>(() => new Set());
+  // Synchronous guard against double clicks: state updates land too late.
+  const inFlightRef = useRef<Set<string>>(new Set());
   const [addOpen, setAddOpen] = useState(false);
 
   // Ties every waitForJob/runOnLocalWorker call below to this component
@@ -384,7 +388,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
           title: String(j.title ?? "").trim(),
           company: String(j.company ?? "").trim(),
           location: j.location ? String(j.location) : undefined,
-          apply_url: j.apply_url ? String(j.apply_url) : undefined,
+          apply_url: safeExternalUrl(j.apply_url ? String(j.apply_url) : null) ?? undefined,
           summary: j.summary ? String(j.summary) : undefined,
           fit_score: typeof j.fit_score === "number" ? j.fit_score : undefined,
           fit_reason: j.fit_reason ? String(j.fit_reason) : undefined,
@@ -482,10 +486,48 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     await runSearch(newHistory);
   }
 
+  /** Returns the id of a live card for this job in this session, if any. */
+  async function findExistingCard(job: FoundJob): Promise<string | null> {
+    const { data } = await (supabase as any)
+      .from("mc_tracked_jobs")
+      .select("id")
+      .eq("session_id", sessionId)
+      .eq("company", job.company)
+      .eq("job_title", job.title)
+      .is("deleted_at", null)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    return data?.id ?? null;
+  }
+
   async function saveToBoard(job: FoundJob) {
+    const key = `${job.company}::${job.title}`;
+    const guardKey = `save::${key}`;
+    if (inFlightRef.current.has(guardKey)) return;
+    inFlightRef.current.add(guardKey);
+    setSavingKeys((s) => new Set(s).add(key));
+    try {
+      await saveToBoardInner(job, key);
+    } finally {
+      inFlightRef.current.delete(guardKey);
+      setSavingKeys((s) => {
+        const next = new Set(s);
+        next.delete(key);
+        return next;
+      });
+    }
+  }
+
+  async function saveToBoardInner(job: FoundJob, key: string) {
     const { data: userData } = await supabase.auth.getUser();
     if (!userData?.user) {
       toast({ title: "Not signed in", variant: "destructive" });
+      return;
+    }
+    if (await findExistingCard(job)) {
+      setSavedTitles((s) => new Set(s).add(key));
+      toast({ title: "Already on your board", description: `${job.company} · ${job.title}` });
       return;
     }
     const { error } = await (supabase as any).from("mc_tracked_jobs").insert({
@@ -503,7 +545,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       toast({ title: "Couldn't save", description: error.message, variant: "destructive" });
       return;
     }
-    setSavedTitles((s) => new Set(s).add(`${job.company}::${job.title}`));
+    setSavedTitles((s) => new Set(s).add(key));
     toast({ title: "Saved to board", description: `${job.company} · ${job.title}` });
   }
 
@@ -515,6 +557,23 @@ export default function DiscoverTab({ sessionId, session }: Props) {
    */
   async function tailorFromDiscover(job: FoundJob) {
     const key = `${job.company}::${job.title}`;
+    const guardKey = `tailor::${key}`;
+    if (inFlightRef.current.has(guardKey)) return;
+    inFlightRef.current.add(guardKey);
+    setTailoring((t) => ({ ...t, [key]: null }));
+    try {
+      await tailorFromDiscoverInner(job, key);
+    } finally {
+      inFlightRef.current.delete(guardKey);
+      setTailoring((t) => {
+        const next = { ...t };
+        delete next[key];
+        return next;
+      });
+    }
+  }
+
+  async function tailorFromDiscoverInner(job: FoundJob, key: string) {
     if (!job.summary || !job.summary.trim()) {
       toast({
         title: "AI didn't return a job description",
@@ -534,8 +593,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       return;
     }
 
-    setTailoringKey(key);
-    setTailoringStatus("queued");
+    setTailoring((t) => ({ ...t, [key]: "queued" }));
 
     try {
       // 1. Save the discovered job to mc_tracked_jobs so we can link the tailored resume.
@@ -544,21 +602,10 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         toast({ title: "Not signed in", variant: "destructive" });
         return;
       }
-      let trackedJobId: string | null = null;
-      if (savedTitles.has(key)) {
-        // Already saved, find the existing row.
-        const { data: existing } = await (supabase as any)
-          .from("mc_tracked_jobs")
-          .select("id")
-          .eq("session_id", sessionId)
-          .eq("company", job.company)
-          .eq("job_title", job.title)
-          .is("deleted_at", null)
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
-        trackedJobId = existing?.id ?? null;
-      }
+      // Reuse a card already on the board (saved here, from the Board, or
+      // added manually) instead of creating a duplicate.
+      let trackedJobId: string | null = await findExistingCard(job);
+      if (trackedJobId) setSavedTitles((s) => new Set(s).add(key));
       if (!trackedJobId) {
         const { data: tracked, error: trackErr } = await (supabase as any)
           .from("mc_tracked_jobs")
@@ -614,9 +661,13 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         model: "sonnet-4-6",
         input: { tracked_job_id: trackedJobId, company: job.company, job_title: job.title },
         timeoutMs: 6 * 60 * 1000,
-        onProgress: (s) => setTailoringStatus(s),
+        onProgress: (s) => setTailoring((t) => (key in t ? { ...t, [key]: s } : t)),
         signal: abortRef.current?.signal,
       });
+
+      if (!result || !result.trim()) {
+        throw new Error("The AI returned an empty resume. Please try again.");
+      }
 
       // 3. Save tailored resume + link it to the tracked job.
       const { data: tailored, error: insertErr } = await (supabase as any)
@@ -645,7 +696,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
 
       toast({
         title: "Tailored resume ready",
-        description: `${job.company} · ${job.title}, see the Resumes tab.`,
+        description: `${job.company} · ${job.title}. Open the Resumes tab to view it.`,
       });
     } catch (e) {
       // The user switched away mid-tailor (runOnLocalWorker was aborted on
@@ -653,9 +704,6 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       if (isJobCancelled(e)) return;
       const msg = e instanceof Error ? e.message : String(e);
       toast({ title: "Tailor failed", description: msg, variant: "destructive" });
-    } finally {
-      setTailoringKey(null);
-      setTailoringStatus(null);
     }
   }
 
@@ -798,6 +846,10 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         {foundJobs.map((job, idx) => {
           const key = `${job.company}::${job.title}`;
           const isSaved = savedTitles.has(key);
+          const isTailoring = key in tailoring;
+          const tailoringStatus = tailoring[key];
+          const isSaving = savingKeys.has(key);
+          const applyHref = safeExternalUrl(job.apply_url);
           return (
             <Card key={`${key}::${idx}`} className="p-4">
               <div className="flex items-start gap-3">
@@ -830,10 +882,10 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     size="sm"
                     variant="default"
                     onClick={() => tailorFromDiscover(job)}
-                    disabled={tailoringKey === key}
+                    disabled={isTailoring}
                     className="h-7 text-[11px]"
                   >
-                    {tailoringKey === key ? (
+                    {isTailoring ? (
                       <>
                         <Loader2 className="w-3 h-3 mr-1 animate-spin" />
                         {tailoringStatus === "queued" && "Queued…"}
@@ -851,15 +903,21 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     size="sm"
                     variant={isSaved ? "outline" : "ghost"}
                     onClick={() => saveToBoard(job)}
-                    disabled={isSaved || tailoringKey === key}
+                    disabled={isSaved || isSaving || isTailoring}
                     className="h-7 text-[11px]"
                   >
-                    {isSaved ? <BookmarkCheck className="w-3 h-3 mr-1" /> : <Bookmark className="w-3 h-3 mr-1" />}
-                    {isSaved ? "Saved" : "Save only"}
+                    {isSaving ? (
+                      <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                    ) : isSaved ? (
+                      <BookmarkCheck className="w-3 h-3 mr-1" />
+                    ) : (
+                      <Bookmark className="w-3 h-3 mr-1" />
+                    )}
+                    {isSaved ? "Saved" : isSaving ? "Saving…" : "Save only"}
                   </Button>
-                  {job.apply_url && (
+                  {applyHref && (
                     <Button asChild size="sm" variant="outline" className="h-7 text-[11px]">
-                      <a href={job.apply_url} target="_blank" rel="noopener noreferrer">
+                      <a href={applyHref} target="_blank" rel="noopener noreferrer">
                         <ExternalLink className="w-3 h-3 mr-1" /> Open
                       </a>
                     </Button>
