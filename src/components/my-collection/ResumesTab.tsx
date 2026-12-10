@@ -138,7 +138,6 @@ export default function ResumesTab({
         <FileText className="w-10 h-10 mx-auto text-muted-foreground/50 mb-3" />
         <p className="text-sm text-muted-foreground">
           No tailored resumes yet. Save a job in Discover, then click "Tailor to job" to create one.
-          here.
         </p>
       </Card>
     );
@@ -239,10 +238,14 @@ function downloadAsMarkdown(r: TailoredResume) {
 }
 
 async function downloadAsPdf(r: TailoredResume, toast: ReturnType<typeof useToast>["toast"]) {
+  // Open the tab synchronously, inside the click, so popup blockers (Safari
+  // in particular) don't swallow it once we've awaited the render.
+  const popup = typeof window !== "undefined" ? window.open("", "_blank") : null;
   const { data, error } = await (supabase as any).functions.invoke("mc-render-resume", {
     body: { resume_id: r.id, format: "pdf" },
   });
   if (error || !data?.url) {
+    popup?.close();
     toast({
       title: "PDF export failed",
       description: error?.message ?? "The server didn't return a download URL.",
@@ -250,7 +253,12 @@ async function downloadAsPdf(r: TailoredResume, toast: ReturnType<typeof useToas
     });
     return;
   }
-  window.open(data.url, "_blank");
+  if (popup && !popup.closed) {
+    popup.opener = null;
+    popup.location.href = data.url;
+  } else {
+    window.location.href = data.url;
+  }
 }
 
 // Splits a line on **bold** markers into alternating plain/bold runs. Bold-ness
@@ -343,10 +351,14 @@ function CanvasEditor({
     setAiSuggestions([]);
     try {
       const { data, error } = await (supabase as any).functions.invoke("enhance-bullet", {
-        body: { line: selectedLine, mode, context: { full_resume: cv } },
+        body: { bullet: selectedLine.replace(/^\s*[-*]\s+/, ""), mode },
       });
       if (error) throw error;
-      setAiSuggestions(data?.suggestions ?? []);
+      const suggestions: string[] = Array.isArray(data?.suggestions) ? data.suggestions : [];
+      if (suggestions.length === 0) {
+        toast({ title: "No suggestions this time", description: "Try again or pick a different line." });
+      }
+      setAiSuggestions(suggestions);
     } catch (e) {
       toast({
         title: "AI rewrite failed",
@@ -361,9 +373,12 @@ function CanvasEditor({
   function applySuggestion(text: string) {
     if (!selectedLine || !selectedRange) return;
     const { start, end } = selectedRange;
-    setCv((c) => c.slice(0, start) + text + c.slice(end));
-    setSelectedLine(text);
-    setSelectedRange({ start, end: start + text.length });
+    // Keep the original line's indent + bullet marker; suggestions come back bare.
+    const prefix = cv.slice(start, end).match(/^\s*(?:[-*]\s+)?/)?.[0] ?? "";
+    const next = prefix + text.replace(/^\s*[-*]\s+/, "").trim();
+    setCv((c) => c.slice(0, start) + next + c.slice(end));
+    setSelectedLine(next.trim());
+    setSelectedRange({ start, end: start + next.length });
     setAiSuggestions([]);
   }
 

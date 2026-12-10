@@ -52,6 +52,8 @@ interface Props {
  * Lets the user edit a session's name + targeting profile + master resume,
  * connect Gmail per-session, and archive the session.
  */
+const NO_RESUME = "__none__";
+
 export default function SessionSettingsDialog({ open, onClose, session, onSaved, onArchived }: Props) {
   const { toast } = useToast();
   const [name, setName] = useState("");
@@ -81,7 +83,19 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
         .select("id,title,updated_at")
         .order("updated_at", { ascending: false })
         .limit(20);
-      setResumes((data as Resume[]) ?? []);
+      let list = (data as Resume[]) ?? [];
+      // The pinned master resume may be older than the 20 most recent; make
+      // sure it's selectable so the trigger doesn't render blank.
+      const pinned = session.master_resume_id;
+      if (pinned && !list.some((r) => r.id === pinned)) {
+        const { data: pinnedRow } = await supabase
+          .from("resumes")
+          .select("id,title,updated_at")
+          .eq("id", pinned)
+          .maybeSingle();
+        if (pinnedRow) list = [pinnedRow as Resume, ...list];
+      }
+      setResumes(list);
     })();
   }, [open, session]);
 
@@ -147,8 +161,8 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
         <DialogHeader>
           <DialogTitle>Session settings</DialogTitle>
           <DialogDescription>
-            Edit who this session is targeting. Changes apply right away, Discover and the AI tailor
-            both pull from these values.
+            Edit who this session is targeting. Changes apply after you click Save. Discover and the AI
+            tailor both use these values.
           </DialogDescription>
         </DialogHeader>
 
@@ -165,11 +179,16 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
 
           <div>
             <Label htmlFor="mc-set-resume">Master resume</Label>
-            <Select value={resumeId || ""} onValueChange={setResumeId} disabled={saving}>
+            <Select
+              value={resumeId || NO_RESUME}
+              onValueChange={(v) => setResumeId(v === NO_RESUME ? "" : v)}
+              disabled={saving}
+            >
               <SelectTrigger id="mc-set-resume">
-                <SelectValue placeholder="None, pick a resume" />
+                <SelectValue placeholder="Pick a resume" />
               </SelectTrigger>
               <SelectContent>
+                <SelectItem value={NO_RESUME}>None (use my most recent resume)</SelectItem>
                 {resumes.map((r) => (
                   <SelectItem key={r.id} value={r.id}>
                     {r.title || "(untitled)"}

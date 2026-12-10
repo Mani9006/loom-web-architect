@@ -35,7 +35,14 @@ serve(async (req) => {
       });
     }
 
-    const { bullet, jobTitle, company } = await req.json();
+    const { bullet, jobTitle, company, mode } = await req.json();
+    // Optional rewrite focus used by the My Collection resume canvas.
+    const MODE_HINTS: Record<string, string> = {
+      tighten: "Focus on making it shorter and punchier without losing meaning.",
+      keywords: "Focus on working in relevant ATS keywords for the target role, only where the original supports them.",
+      voice: "Keep the candidate's original wording and tone; make light edits for clarity and impact only.",
+    };
+    const modeHint = typeof mode === "string" && MODE_HINTS[mode] ? `\n\n${MODE_HINTS[mode]}` : "";
 
     if (!bullet) {
       return new Response(JSON.stringify({ error: "Bullet text is required" }), {
@@ -60,7 +67,7 @@ Return ONLY a JSON object: {"suggestions": ["improved bullet 1", "improved bulle
         },
         {
           role: "user",
-          content: `Improve this bullet point for a ${jobTitle || "professional"} role at ${company || "a company"}:\n\n"${bullet}"`,
+          content: `Improve this bullet point for a ${jobTitle || "professional"} role at ${company || "a company"}:\n\n"${bullet}"${modeHint}\n\nNever invent employers, dates, metrics, or skills that the original bullet does not support.`,
         },
       ],
       { maxTokens: 500, temperature: 0.7 },
