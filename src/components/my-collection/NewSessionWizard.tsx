@@ -16,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
+import { parseCompTarget, parseList } from "@/lib/mc-collection";
 
 interface Resume {
   id: string;
@@ -148,6 +149,10 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
       toast({ title: "Session needs a name" });
       return;
     }
+    if (compTarget.trim() && parseCompTarget(compTarget) === null) {
+      toast({ title: "Target comp should be a number", description: "For example 120000 or 120k.", variant: "destructive" });
+      return;
+    }
     setSubmitting(true);
 
     // Always include user_id explicitly. The RLS policy on mc_sessions is
@@ -166,16 +171,10 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
     }
 
     const targetProfile = {
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: parseList(targetRolesText),
+      target_locations: parseList(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: parseCompTarget(compTarget),
       visa_status: visa,
     };
 
@@ -200,7 +199,7 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
   }
 
   return (
-    <Dialog open={open} onOpenChange={(v) => !v && handleCancel()}>
+    <Dialog open={open} onOpenChange={(v) => !v && !submitting && onClose()}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>New Session</DialogTitle>
@@ -274,8 +273,8 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
               <Label htmlFor="mc-comp">Target total comp ($, optional)</Label>
               <Input
                 id="mc-comp"
-                placeholder="120000"
-                type="number"
+                placeholder="120000 or 120k"
+                inputMode="numeric"
                 value={compTarget}
                 onChange={(e) => setCompTarget(e.target.value)}
               />

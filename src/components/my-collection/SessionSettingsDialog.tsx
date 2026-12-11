@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/hooks/use-toast";
+import { parseCompTarget, parseList, profileList } from "@/lib/mc-collection";
 import { Archive } from "lucide-react";
 
 interface Resume {
@@ -70,8 +71,8 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
     const tp = (session.target_profile ?? {}) as Record<string, unknown>;
     setName(session.name ?? "");
     setResumeId(session.master_resume_id ?? "");
-    setTargetRolesText(((tp.target_roles as string[]) ?? []).join(", "));
-    setLocationsText(((tp.target_locations as string[]) ?? []).join(", "));
+    setTargetRolesText(profileList(tp, "target_roles").join(", "));
+    setLocationsText(profileList(tp, "target_locations").join(", "));
     setRemoteOnly(!!tp.remote_only);
     setCompTarget(tp.comp_target != null ? String(tp.comp_target) : "");
     setVisa((tp.visa_status as string) ?? "us_citizen");
@@ -90,19 +91,17 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
       toast({ title: "Session needs a name", variant: "destructive" });
       return;
     }
+    if (compTarget.trim() && parseCompTarget(compTarget) === null) {
+      toast({ title: "Target comp should be a number", description: "For example 120000 or 120k.", variant: "destructive" });
+      return;
+    }
     setSaving(true);
     const targetProfile = {
       ...(session.target_profile ?? {}),
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: parseList(targetRolesText),
+      target_locations: parseList(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: parseCompTarget(compTarget),
       visa_status: visa,
     };
     const updates = {

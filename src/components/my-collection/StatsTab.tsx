@@ -3,6 +3,7 @@ import { Card } from "@/components/ui/card";
 import { BarChart3, Briefcase, FileText, Star } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
+import { computeSessionFunnel } from "@/lib/mc-collection";
 
 interface StatusCounts {
   total: number;
@@ -37,7 +38,7 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
         const [jobsResult, resumesResult] = await Promise.all([
           (supabase as any)
             .from("mc_tracked_jobs")
-            .select("status")
+            .select("status,applied_at")
             .eq("session_id", sessionId)
             .is("deleted_at", null),
           (supabase as any)
@@ -51,16 +52,18 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
         if (jobsResult.error) throw new Error(jobsResult.error.message);
         if (resumesResult.error) throw new Error(resumesResult.error.message);
 
-        const rows: { status: string }[] = jobsResult.data ?? [];
-        const tally = (s: string) => rows.filter((r) => r.status === s).length;
+        const rows: { status: string; applied_at: string | null }[] = jobsResult.data ?? [];
+        // Funnel semantics: cards that moved past Applied still count as
+        // applied, so the response rate stays meaningful (and <= 100%).
+        const f = computeSessionFunnel(rows);
 
         setCounts({
-          total: rows.length,
-          saved: tally("saved"),
-          applied: tally("applied"),
-          interview: tally("interview") + tally("take_home"),
-          offer: tally("offer"),
-          rejected: tally("rejected"),
+          total: f.total,
+          saved: f.saved,
+          applied: f.applied,
+          interview: f.interviews,
+          offer: f.offers,
+          rejected: f.rejected,
           resumes: resumesResult.count ?? 0,
         });
       } catch (e) {
@@ -79,10 +82,10 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
     };
   }, [sessionId]);
 
+  // Offers are already included in the interview count (an offer implies
+  // the candidate got past the interview stage), so don't double count.
   const responseRate =
-    counts.applied > 0
-      ? Math.round(((counts.interview + counts.offer) / counts.applied) * 100)
-      : null;
+    counts.applied > 0 ? Math.min(100, Math.round((counts.interview / counts.applied) * 100)) : null;
 
   return (
     <div className="space-y-4">
@@ -131,12 +134,39 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
         </div>
       )}
 
-      <Card className="p-6 text-center border-dashed">
-        <BarChart3 className="w-10 h-10 mx-auto text-muted-foreground/50 mb-3" />
-        <p className="text-sm text-muted-foreground max-w-md mx-auto">
-          Detailed charts (days-to-interview, top companies, AI tokens used) coming in a future update.
-        </p>
-      </Card>
+      {!loading && counts.total > 0 && (
+        <Card className="p-5">
+          <div className="text-xs text-muted-foreground mb-3">Pipeline</div>
+          <div className="space-y-2">
+            {[
+              { label: "On the board", value: counts.total },
+              { label: "Applied", value: counts.applied },
+              { label: "Interviewing", value: counts.interview },
+              { label: "Offers", value: counts.offer },
+            ].map((row) => (
+              <div key={row.label} className="flex items-center gap-3 text-sm">
+                <span className="w-28 shrink-0 text-muted-foreground text-xs">{row.label}</span>
+                <div className="flex-1 h-2 rounded bg-muted overflow-hidden" aria-hidden="true">
+                  <div
+                    className="h-full bg-primary rounded"
+                    style={{ width: `${counts.total ? Math.round((row.value / counts.total) * 100) : 0}%` }}
+                  />
+                </div>
+                <span className="w-8 text-right tabular-nums">{row.value}</span>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {!loading && counts.total === 0 && (
+        <Card className="p-6 text-center border-dashed">
+          <BarChart3 className="w-10 h-10 mx-auto text-muted-foreground/50 mb-3" />
+          <p className="text-sm text-muted-foreground max-w-md mx-auto">
+            Save jobs from Discover or add them on the Board, and your pipeline stats will show up here.
+          </p>
+        </Card>
+      )}
     </div>
   );
 }
