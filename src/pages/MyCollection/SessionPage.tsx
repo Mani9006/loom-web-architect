@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useParams, useNavigate, useSearchParams, Link } from "react-router-dom";
-import { ArrowLeft, Search, FileText, Columns3, BarChart3, Settings, Trash2, Inbox } from "lucide-react";
+import { ArrowLeft, Search, FileText, Columns3, BarChart3, Settings, Trash2, Inbox, AlertCircle, RotateCcw } from "lucide-react";
+import { Card } from "@/components/ui/card";
 import { supabase } from "@/integrations/supabase/client";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
@@ -26,6 +27,11 @@ interface MCSession {
   updated_at: string;
 }
 
+const TABS = ["discover", "resumes", "board", "inbox", "stats"] as const;
+function normalizeTab(value: string | null | undefined): string | null {
+  return value && (TABS as readonly string[]).includes(value) ? value : null;
+}
+
 export default function SessionPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
   const navigate = useNavigate();
@@ -36,14 +42,14 @@ export default function SessionPage() {
   const [tab, setTab] = useState<string>(() => {
     // A ?tab= query param (e.g. from BoardTab's "View tailored resume" link)
     // takes priority so deep links land on the right tab.
-    const fromQuery = searchParams.get("tab");
+    const fromQuery = normalizeTab(searchParams.get("tab"));
     if (fromQuery) return fromQuery;
     // Otherwise restore the active tab on remount (tab switches, browser
     // back/forward) so a tab-app switch doesn't reset the user to "discover".
     if (typeof window === "undefined") return "discover";
     try {
       const stored = sessionStorage.getItem(`mc:active-tab:${window.location.pathname}`);
-      return stored || "discover";
+      return normalizeTab(stored) ?? "discover";
     } catch {
       return "discover";
     }
@@ -52,6 +58,10 @@ export default function SessionPage() {
   const [trashOpen, setTrashOpen] = useState(false);
   // Bumped to force the Board to refresh after a Trash restore.
   const [boardReloadKey, setBoardReloadKey] = useState(0);
+  // Set when the very first load fails, so we can show a retry instead of
+  // an endless skeleton.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const focusResumeId = searchParams.get("resume");
 
   useEffect(() => {
@@ -67,7 +77,7 @@ export default function SessionPage() {
   // remount, pick up the change here instead of only reading it once at
   // mount via useState's initializer.
   useEffect(() => {
-    const fromQuery = searchParams.get("tab");
+    const fromQuery = normalizeTab(searchParams.get("tab"));
     if (fromQuery && fromQuery !== tab) setTab(fromQuery);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
@@ -78,6 +88,7 @@ export default function SessionPage() {
     let hadInitialLoad = false;
     (async () => {
       setLoading(true);
+      setLoadError(null);
       const { data, error } = await supabase
         .from("mc_sessions")
         .select("*")
@@ -97,6 +108,7 @@ export default function SessionPage() {
             defaultMessage: "This application workspace could not be loaded.",
           });
           toast({ title: "Couldn't load workspace", description: safeError.message, variant: "destructive" });
+          setLoadError(safeError.message);
         }
         setLoading(false);
         return;
@@ -120,7 +132,27 @@ export default function SessionPage() {
     // re-fire on every render, which on tab focus produces a flash and
     // can navigate the user away on a transient RLS hiccup.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]);
+  }, [sessionId, reloadNonce]);
+
+  if (loadError && !session) {
+    return (
+      <div className="container max-w-3xl mx-auto py-12 px-4 md:px-8">
+        <Card className="p-8 text-center">
+          <AlertCircle className="w-8 h-8 mx-auto text-destructive mb-3" />
+          <h2 className="font-medium mb-1">Couldn't load this session</h2>
+          <p className="text-sm text-muted-foreground mb-5">{loadError}</p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <Button onClick={() => setReloadNonce((n) => n + 1)}>
+              <RotateCcw className="w-4 h-4 mr-1" /> Try again
+            </Button>
+            <Button asChild variant="outline">
+              <Link to="/my-collection">Back to My Collection</Link>
+            </Button>
+          </div>
+        </Card>
+      </div>
+    );
+  }
 
   if (loading || !session) {
     return (
@@ -142,12 +174,19 @@ export default function SessionPage() {
           </Link>
         </Button>
       </div>
-      <div className="flex items-center justify-between mb-5">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{session.name}</h1>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-5">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-semibold tracking-tight break-words">
+            {session.name}
+            {session.status === "archived" && (
+              <span className="ml-2 align-middle text-xs font-normal text-muted-foreground border rounded px-1.5 py-0.5">
+                Archived
+              </span>
+            )}
+          </h1>
           <p className="text-xs text-muted-foreground mt-1">Job discovery, tailored resumes, applications, and replies in one workspace.</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <WorkerStatusBadge />
           <Button variant="outline" size="sm" onClick={() => setTrashOpen(true)}>
             <Trash2 className="w-3.5 h-3.5 mr-1" /> Trash
@@ -170,19 +209,19 @@ export default function SessionPage() {
       >
         <TabsList className="grid h-auto w-full max-w-3xl grid-cols-5">
           <TabsTrigger value="discover" className="gap-2">
-            <Search className="w-4 h-4" /> Discover
+            <Search className="w-4 h-4" aria-hidden="true" /> <span className="hidden sm:inline">Discover</span><span className="sr-only sm:hidden">Discover</span>
           </TabsTrigger>
           <TabsTrigger value="resumes" className="gap-2">
-            <FileText className="w-4 h-4" /> Resumes
+            <FileText className="w-4 h-4" aria-hidden="true" /> <span className="hidden sm:inline">Resumes</span><span className="sr-only sm:hidden">Resumes</span>
           </TabsTrigger>
           <TabsTrigger value="board" className="gap-2">
-            <Columns3 className="w-4 h-4" /> Board
+            <Columns3 className="w-4 h-4" aria-hidden="true" /> <span className="hidden sm:inline">Board</span><span className="sr-only sm:hidden">Board</span>
           </TabsTrigger>
           <TabsTrigger value="inbox" className="gap-2">
-            <Inbox className="w-4 h-4" /> Inbox
+            <Inbox className="w-4 h-4" aria-hidden="true" /> <span className="hidden sm:inline">Inbox</span><span className="sr-only sm:hidden">Inbox</span>
           </TabsTrigger>
           <TabsTrigger value="stats" className="gap-2">
-            <BarChart3 className="w-4 h-4" /> Stats
+            <BarChart3 className="w-4 h-4" aria-hidden="true" /> <span className="hidden sm:inline">Stats</span><span className="sr-only sm:hidden">Stats</span>
           </TabsTrigger>
         </TabsList>
 

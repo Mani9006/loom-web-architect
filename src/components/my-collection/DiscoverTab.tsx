@@ -28,6 +28,7 @@ import {
   type AIJob,
 } from "@/lib/mc-ai-jobs";
 import AddJobManuallyDialog from "./AddJobManuallyDialog";
+import { jobKey, profileList, safeExternalUrl } from "@/lib/mc-collection";
 
 // ── Persistence ─────────────────────────────────────────────────────────────
 // Discover state lives in sessionStorage so switching apps/tabs/refreshing the
@@ -126,6 +127,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     initial.current?.activeJobHistory ?? [],
   );
   const [tailoringKey, setTailoringKey] = useState<string | null>(null);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
   const [tailoringStatus, setTailoringStatus] = useState<JobStatus | null>(null);
   const [addOpen, setAddOpen] = useState(false);
 
@@ -139,6 +141,30 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     abortRef.current = controller;
     return () => controller.abort();
   }, []);
+
+  // Mark results that are already on this session's board as saved, so a
+  // fresh tab (or a search re-run) doesn't let the user add duplicates.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const { data, error } = await (supabase as any)
+        .from("mc_tracked_jobs")
+        .select("company,job_title")
+        .eq("session_id", sessionId)
+        .is("deleted_at", null);
+      if (cancelled || error || !data) return;
+      const rows = data as { company: string; job_title: string }[];
+      if (rows.length === 0) return;
+      setSavedTitles((prev) => {
+        const next = new Set(prev);
+        for (const r of rows) next.add(jobKey(r.company, r.job_title));
+        return next;
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId]);
 
   // Mirror state to sessionStorage on every change.
   useEffect(() => {
@@ -204,8 +230,8 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   }, []);
 
   const tp = (session.target_profile ?? {}) as Record<string, unknown>;
-  const targetRoles = (tp.target_roles as string[]) ?? [];
-  const targetLocations = (tp.target_locations as string[]) ?? [];
+  const targetRoles = profileList(tp, "target_roles");
+  const targetLocations = profileList(tp, "target_locations");
   const remoteOnly = !!tp.remote_only;
   const compTarget = (tp.comp_target as number | null) ?? null;
   const visa = (tp.visa_status as string) ?? "";
@@ -483,6 +509,18 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   }
 
   async function saveToBoard(job: FoundJob) {
+    const key = jobKey(job.company, job.title);
+    // Guard against double clicks and re-saving something already on the board.
+    if (savingKey === key || savedTitles.has(key)) return;
+    setSavingKey(key);
+    try {
+      await saveToBoardInner(job);
+    } finally {
+      setSavingKey(null);
+    }
+  }
+
+  async function saveToBoardInner(job: FoundJob) {
     const { data: userData } = await supabase.auth.getUser();
     if (!userData?.user) {
       toast({ title: "Not signed in", variant: "destructive" });
@@ -495,7 +533,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       job_title: job.title,
       company: job.company,
       location: job.location ?? null,
-      apply_url: job.apply_url ?? null,
+      apply_url: safeExternalUrl(job.apply_url),
       jd_md: job.summary ?? null,
       status: "saved",
     });
@@ -503,7 +541,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       toast({ title: "Couldn't save", description: error.message, variant: "destructive" });
       return;
     }
-    setSavedTitles((s) => new Set(s).add(`${job.company}::${job.title}`));
+    setSavedTitles((s) => new Set(s).add(jobKey(job.company, job.title)));
     toast({ title: "Saved to board", description: `${job.company} · ${job.title}` });
   }
 
@@ -514,7 +552,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
    * master resume directly from session settings.
    */
   async function tailorFromDiscover(job: FoundJob) {
-    const key = `${job.company}::${job.title}`;
+    const key = jobKey(job.company, job.title);
     if (!job.summary || !job.summary.trim()) {
       toast({
         title: "AI didn't return a job description",
@@ -569,7 +607,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
             job_title: job.title,
             company: job.company,
             location: job.location ?? null,
-            apply_url: job.apply_url ?? null,
+            apply_url: safeExternalUrl(job.apply_url),
             jd_md: job.summary,
             status: "saved",
           })
@@ -796,7 +834,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     foundJobs.length === 0 ? null : (
       <div className="space-y-2">
         {foundJobs.map((job, idx) => {
-          const key = `${job.company}::${job.title}`;
+          const key = jobKey(job.company, job.title);
           const isSaved = savedTitles.has(key);
           return (
             <Card key={`${key}::${idx}`} className="p-4">
@@ -851,15 +889,15 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     size="sm"
                     variant={isSaved ? "outline" : "ghost"}
                     onClick={() => saveToBoard(job)}
-                    disabled={isSaved || tailoringKey === key}
+                    disabled={isSaved || tailoringKey === key || savingKey === key}
                     className="h-7 text-[11px]"
                   >
                     {isSaved ? <BookmarkCheck className="w-3 h-3 mr-1" /> : <Bookmark className="w-3 h-3 mr-1" />}
                     {isSaved ? "Saved" : "Save only"}
                   </Button>
-                  {job.apply_url && (
+                  {safeExternalUrl(job.apply_url) && (
                     <Button asChild size="sm" variant="outline" className="h-7 text-[11px]">
-                      <a href={job.apply_url} target="_blank" rel="noopener noreferrer">
+                      <a href={safeExternalUrl(job.apply_url) ?? undefined} target="_blank" rel="noopener noreferrer">
                         <ExternalLink className="w-3 h-3 mr-1" /> Open
                       </a>
                     </Button>

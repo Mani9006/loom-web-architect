@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useToast } from "@/hooks/use-toast";
 import NewSessionWizard from "@/components/my-collection/NewSessionWizard";
+import { computeSessionFunnel, profileList } from "@/lib/mc-collection";
 
 interface MCSession {
   id: string;
@@ -61,26 +62,29 @@ export default function MyCollectionPage() {
   async function loadStats(sessionIds: string[]) {
     if (sessionIds.length === 0) return;
     try {
-      const { data } = await (supabase as any)
+      const { data, error } = await (supabase as any)
         .from("mc_tracked_jobs")
-        .select("session_id,status")
+        .select("session_id,status,applied_at")
         .in("session_id", sessionIds)
         .is("deleted_at", null);
-      const rows: { session_id: string; status: string }[] = data ?? [];
+      if (error) return;
+      const rows: { session_id: string; status: string; applied_at: string | null }[] = data ?? [];
+      const bySession = new Map<string, typeof rows>();
+      for (const r of rows) {
+        const list = bySession.get(r.session_id) ?? [];
+        list.push(r);
+        bySession.set(r.session_id, list);
+      }
       const map: Record<string, SessionStats> = {};
       for (const sid of sessionIds) {
-        const jobRows = rows.filter((r) => r.session_id === sid);
-        map[sid] = {
-          discovered: jobRows.length,
-          applied: jobRows.filter((r) => r.status === "applied").length,
-          interviews:
-            jobRows.filter((r) => r.status === "interview").length +
-            jobRows.filter((r) => r.status === "take_home").length,
-        };
+        // Funnel semantics: a card that moved from Applied to Interview still
+        // counts as applied, so numbers only go up as the search progresses.
+        const f = computeSessionFunnel(bySession.get(sid) ?? []);
+        map[sid] = { discovered: f.total, applied: f.applied, interviews: f.interviews };
       }
       setStatsMap(map);
     } catch {
-      // Non-critical, cards just show "," if this fails.
+      // Non-critical, cards just show a dash if this fails.
     }
   }
 
@@ -100,6 +104,7 @@ export default function MyCollectionPage() {
     if (error) {
       toast({ title: "Archive failed", description: error.message, variant: "destructive" });
     } else {
+      toast({ title: "Session archived", description: "Find it under Show archived." });
       await loadSessions();
     }
   }
@@ -130,13 +135,14 @@ export default function MyCollectionPage() {
     if (error) {
       toast({ title: "Delete failed", description: error.message, variant: "destructive" });
     } else {
+      toast({ title: "Session deleted" });
       await loadSessions();
     }
   }
 
   return (
     <div className="container max-w-6xl mx-auto py-8 px-4 md:px-8">
-      <div className="flex items-start justify-between mb-2">
+      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 mb-2">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight flex items-center gap-2">
             <FolderOpen className="w-6 h-6 text-primary" />
@@ -147,7 +153,12 @@ export default function MyCollectionPage() {
             applications. Run multiple at once for different roles or industries.
           </p>
         </div>
-        <Button onClick={() => setWizardOpen(true)} disabled={atCap} className="shrink-0">
+        <Button
+          onClick={() => setWizardOpen(true)}
+          disabled={atCap}
+          className="shrink-0 self-start"
+          title={atCap ? `You can have at most ${ACTIVE_LIMIT} active sessions. Archive one to start another.` : undefined}
+        >
           <Plus className="w-4 h-4 mr-1" /> New Session
         </Button>
       </div>
@@ -156,8 +167,10 @@ export default function MyCollectionPage() {
         <Badge variant="outline" className="font-normal">
           {activeSessions.length}/{ACTIVE_LIMIT} active
         </Badge>
+        {atCap && <span>Limit reached, archive a session to start a new one.</span>}
         {archivedSessions.length > 0 && (
           <button
+            type="button"
             onClick={() => setShowArchived((s) => !s)}
             className="hover:text-foreground transition-colors"
           >
@@ -181,6 +194,23 @@ export default function MyCollectionPage() {
         </Card>
       ) : (
         <>
+          {activeSessions.length === 0 && (
+            <Card className="p-8 text-center border-dashed">
+              <p className="text-sm text-muted-foreground mb-4">
+                No active sessions. Start a new one, or reactivate an archived session.
+              </p>
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button onClick={() => setWizardOpen(true)}>
+                  <Plus className="w-4 h-4 mr-1" /> New session
+                </Button>
+                {!showArchived && (
+                  <Button variant="outline" onClick={() => setShowArchived(true)}>
+                    <Archive className="w-4 h-4 mr-1" /> Show archived
+                  </Button>
+                )}
+              </div>
+            </Card>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {activeSessions.map((s) => (
               <SessionCard
@@ -246,13 +276,22 @@ function SessionCard({
   onReactivate?: () => void;
   onDelete: () => void;
 }) {
-  const tp = (session.target_profile ?? {}) as Record<string, unknown>;
-  const targetRoles = Array.isArray(tp.target_roles) ? (tp.target_roles as string[]) : [];
+  const targetRoles = profileList(session.target_profile, "target_roles");
 
   return (
     <Card
-      className="p-5 hover:border-primary/40 transition-colors cursor-pointer relative group"
+      className="p-5 hover:border-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring transition-colors cursor-pointer relative group"
       onClick={onOpen}
+      role="link"
+      tabIndex={0}
+      aria-label={`Open session ${session.name}`}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpen();
+        }
+      }}
     >
       <div className="flex items-start justify-between mb-3">
         <h3 className="font-medium text-[15px] leading-tight pr-8 line-clamp-2">{session.name}</h3>
@@ -262,7 +301,12 @@ function SessionCard({
             onClick={(e) => e.stopPropagation()}
             className="absolute top-3 right-3"
           >
-            <Button variant="ghost" size="icon" className="h-7 w-7 opacity-0 group-hover:opacity-100">
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="Session actions"
+              className="h-7 w-7 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+            >
               <MoreVertical className="w-4 h-4" />
             </Button>
           </DropdownMenuTrigger>
@@ -273,6 +317,7 @@ function SessionCard({
             {archived && onReactivate && (
               <DropdownMenuItem onClick={onReactivate}>Reactivate</DropdownMenuItem>
             )}
+            <DropdownMenuItem onClick={onOpen}>Open</DropdownMenuItem>
             <DropdownMenuItem onClick={onDelete} className="text-destructive">
               Delete
             </DropdownMenuItem>
@@ -296,9 +341,9 @@ function SessionCard({
       )}
 
       <div className="grid grid-cols-3 gap-2 text-center mt-4 pt-3 border-t">
-        <SessionStat label="On board" value={stats?.discovered ?? ","} />
-        <SessionStat label="Applied" value={stats?.applied ?? ","} />
-        <SessionStat label="Interviews" value={stats?.interviews ?? ","} />
+        <SessionStat label="On board" value={stats?.discovered ?? "—"} />
+        <SessionStat label="Applied" value={stats?.applied ?? "—"} />
+        <SessionStat label="Interviews" value={stats?.interviews ?? "—"} />
       </div>
 
       <div className="text-[10px] text-muted-foreground mt-3 flex items-center gap-1">
