@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { safeExternalUrl } from "@/lib/my-collection";
 import {
   Dialog,
   DialogContent,
@@ -69,12 +70,16 @@ export default function EditTrackedJobDialog({ open, onClose, job, onSaved, onDe
       });
       return;
     }
+    if (applyUrl.trim() && !safeExternalUrl(applyUrl)) {
+      toast({ title: "Check the application link", description: "Use a web address like https://company.com/jobs/123.", variant: "destructive" });
+      return;
+    }
     setSaving(true);
     const updates = {
       company: company.trim(),
       job_title: jobTitle.trim(),
       location: location.trim() || null,
-      apply_url: applyUrl.trim() || null,
+      apply_url: safeExternalUrl(applyUrl),
       jd_md: jdMd.trim() || null,
       notes: notes.trim() || null,
     };
