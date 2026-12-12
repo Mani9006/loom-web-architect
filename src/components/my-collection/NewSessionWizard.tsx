@@ -16,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
+import { parseCompTarget, parseListInput } from "@/lib/my-collection";
 
 interface Resume {
   id: string;
@@ -148,6 +149,10 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
       toast({ title: "Session needs a name" });
       return;
     }
+    if (compTarget.trim() && parseCompTarget(compTarget) === null) {
+      toast({ title: "Check the comp target", description: "Use a number like 150000 or 150k.", variant: "destructive" });
+      return;
+    }
     setSubmitting(true);
 
     // Always include user_id explicitly. The RLS policy on mc_sessions is
@@ -166,16 +171,10 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
     }
 
     const targetProfile = {
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: parseListInput(targetRolesText),
+      target_locations: parseListInput(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: parseCompTarget(compTarget),
       visa_status: visa,
     };
 
@@ -199,8 +198,11 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
     onCreated(data.id);
   }
 
+  // Clicking outside / pressing Escape just closes the dialog and keeps the
+  // draft, so an accidental click doesn't wipe what the user typed. The
+  // explicit Cancel button still resets the form.
   return (
-    <Dialog open={open} onOpenChange={(v) => !v && handleCancel()}>
+    <Dialog open={open} onOpenChange={(v) => !v && !submitting && onClose()}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>New Session</DialogTitle>
@@ -248,7 +250,7 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
         {step === 2 && (
           <div className="space-y-4 py-2">
             <div>
-              <Label htmlFor="mc-roles">Target roles (comma-separated)</Label>
+              <Label htmlFor="mc-roles">Target roles (comma or one per line)</Label>
               <Textarea
                 id="mc-roles"
                 placeholder="ML Engineer, Senior ML Engineer, Applied AI Engineer"
@@ -274,8 +276,8 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
               <Label htmlFor="mc-comp">Target total comp ($, optional)</Label>
               <Input
                 id="mc-comp"
-                placeholder="120000"
-                type="number"
+                placeholder="e.g. 150000 or 150k"
+                inputMode="numeric"
                 value={compTarget}
                 onChange={(e) => setCompTarget(e.target.value)}
               />

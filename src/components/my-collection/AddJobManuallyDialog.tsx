@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { safeExternalUrl } from "@/lib/my-collection";
 import {
   Dialog,
   DialogContent,
@@ -117,6 +118,10 @@ export default function AddJobManuallyDialog({ open, onClose, sessionId, onCreat
       });
       return;
     }
+    if (applyUrl.trim() && !safeExternalUrl(applyUrl)) {
+      toast({ title: "Check the application link", description: "Use a web address like https://company.com/jobs/123.", variant: "destructive" });
+      return;
+    }
     setSaving(true);
 
     const { data: userData, error: userErr } = await supabase.auth.getUser();
@@ -135,7 +140,7 @@ export default function AddJobManuallyDialog({ open, onClose, sessionId, onCreat
         job_title: jobTitle.trim(),
         company: company.trim(),
         location: location.trim() || null,
-        apply_url: applyUrl.trim() || null,
+        apply_url: safeExternalUrl(applyUrl),
         jd_md: jdMd.trim() || null,
         status: "saved",
       })

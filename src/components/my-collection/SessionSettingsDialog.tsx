@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/hooks/use-toast";
+import { parseCompTarget, parseListInput } from "@/lib/my-collection";
 import { Archive } from "lucide-react";
 
 interface Resume {
@@ -34,6 +35,7 @@ interface Resume {
 interface MCSession {
   id: string;
   name: string;
+  status?: string;
   master_resume_id: string | null;
   target_profile: Record<string, unknown>;
 }
@@ -90,19 +92,17 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
       toast({ title: "Session needs a name", variant: "destructive" });
       return;
     }
+    if (compTarget.trim() && parseCompTarget(compTarget) === null) {
+      toast({ title: "Check the comp target", description: "Use a number like 150000 or 150k.", variant: "destructive" });
+      return;
+    }
     setSaving(true);
     const targetProfile = {
       ...(session.target_profile ?? {}),
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: parseListInput(targetRolesText),
+      target_locations: parseListInput(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: parseCompTarget(compTarget),
       visa_status: visa,
     };
     const updates = {
@@ -185,7 +185,7 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
           <Separator />
 
           <div>
-            <Label htmlFor="mc-set-roles">Target roles (comma-separated)</Label>
+            <Label htmlFor="mc-set-roles">Target roles (comma or one per line)</Label>
             <Textarea
               id="mc-set-roles"
               value={targetRolesText}
@@ -219,7 +219,8 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
             <Label htmlFor="mc-set-comp">Target total comp ($, optional)</Label>
             <Input
               id="mc-set-comp"
-              type="number"
+              inputMode="numeric"
+              placeholder="e.g. 150000 or 150k"
               value={compTarget}
               onChange={(e) => setCompTarget(e.target.value)}
               disabled={saving}
@@ -250,9 +251,11 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
         </div>
 
         <DialogFooter className="gap-2">
-          <Button variant="outline" onClick={archive} disabled={saving} className="text-destructive">
-            <Archive className="w-3.5 h-3.5 mr-1" /> Archive session
-          </Button>
+          {session.status !== "archived" && (
+            <Button variant="outline" onClick={archive} disabled={saving} className="text-destructive">
+              <Archive className="w-3.5 h-3.5 mr-1" /> Archive session
+            </Button>
+          )}
           <div className="flex-1" />
           <Button variant="ghost" onClick={onClose} disabled={saving}>
             Close
