@@ -15,6 +15,7 @@ import SessionSettingsDialog from "@/components/my-collection/SessionSettingsDia
 import TrashDialog from "@/components/my-collection/TrashDialog";
 import ApplicationInboxTab from "@/components/my-collection/ApplicationInboxTab";
 import { toUserFacingError } from "@/lib/user-facing-error";
+import { normalizeSessionTab } from "@/lib/mc-collection";
 
 interface MCSession {
   id: string;
@@ -37,13 +38,13 @@ export default function SessionPage() {
     // A ?tab= query param (e.g. from BoardTab's "View tailored resume" link)
     // takes priority so deep links land on the right tab.
     const fromQuery = searchParams.get("tab");
-    if (fromQuery) return fromQuery;
+    if (fromQuery) return normalizeSessionTab(fromQuery);
     // Otherwise restore the active tab on remount (tab switches, browser
     // back/forward) so a tab-app switch doesn't reset the user to "discover".
     if (typeof window === "undefined") return "discover";
     try {
       const stored = sessionStorage.getItem(`mc:active-tab:${window.location.pathname}`);
-      return stored || "discover";
+      return normalizeSessionTab(stored);
     } catch {
       return "discover";
     }
@@ -68,7 +69,7 @@ export default function SessionPage() {
   // mount via useState's initializer.
   useEffect(() => {
     const fromQuery = searchParams.get("tab");
-    if (fromQuery && fromQuery !== tab) setTab(fromQuery);
+    if (fromQuery && normalizeSessionTab(fromQuery) !== tab) setTab(normalizeSessionTab(fromQuery));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
 
@@ -104,8 +105,9 @@ export default function SessionPage() {
       if (!data) {
         if (!hadInitialLoad) {
           toast({ title: "Session not found" });
-          navigate("/my-collection");
+          navigate("/my-collection", { replace: true });
         }
+        setLoading(false);
         return;
       }
       hadInitialLoad = true;
@@ -142,12 +144,12 @@ export default function SessionPage() {
           </Link>
         </Button>
       </div>
-      <div className="flex items-center justify-between mb-5">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{session.name}</h1>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-5">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-semibold tracking-tight break-words">{session.name}</h1>
           <p className="text-xs text-muted-foreground mt-1">Job discovery, tailored resumes, applications, and replies in one workspace.</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <WorkerStatusBadge />
           <Button variant="outline" size="sm" onClick={() => setTrashOpen(true)}>
             <Trash2 className="w-3.5 h-3.5 mr-1" /> Trash
@@ -161,28 +163,28 @@ export default function SessionPage() {
       <Tabs
         value={tab}
         onValueChange={(v) => {
-          setTab(v);
+          setTab(normalizeSessionTab(v));
           // Clear any deep-link query params once the user manually
           // switches tabs, so navigating back to Resumes later doesn't
           // keep re-opening the same tailored resume.
           if (searchParams.toString()) setSearchParams({}, { replace: true });
         }}
       >
-        <TabsList className="grid h-auto w-full max-w-3xl grid-cols-5">
-          <TabsTrigger value="discover" className="gap-2">
-            <Search className="w-4 h-4" /> Discover
+        <TabsList className="grid h-auto w-full max-w-3xl grid-cols-5" aria-label="Session sections">
+          <TabsTrigger value="discover" className="gap-2" title="Discover">
+            <Search className="w-4 h-4" /> <span className="hidden sm:inline">Discover</span>
           </TabsTrigger>
-          <TabsTrigger value="resumes" className="gap-2">
-            <FileText className="w-4 h-4" /> Resumes
+          <TabsTrigger value="resumes" className="gap-2" title="Resumes">
+            <FileText className="w-4 h-4" /> <span className="hidden sm:inline">Resumes</span>
           </TabsTrigger>
-          <TabsTrigger value="board" className="gap-2">
-            <Columns3 className="w-4 h-4" /> Board
+          <TabsTrigger value="board" className="gap-2" title="Board">
+            <Columns3 className="w-4 h-4" /> <span className="hidden sm:inline">Board</span>
           </TabsTrigger>
-          <TabsTrigger value="inbox" className="gap-2">
-            <Inbox className="w-4 h-4" /> Inbox
+          <TabsTrigger value="inbox" className="gap-2" title="Inbox">
+            <Inbox className="w-4 h-4" /> <span className="hidden sm:inline">Inbox</span>
           </TabsTrigger>
-          <TabsTrigger value="stats" className="gap-2">
-            <BarChart3 className="w-4 h-4" /> Stats
+          <TabsTrigger value="stats" className="gap-2" title="Stats">
+            <BarChart3 className="w-4 h-4" /> <span className="hidden sm:inline">Stats</span>
           </TabsTrigger>
         </TabsList>
 
