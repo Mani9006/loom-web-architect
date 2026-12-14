@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
+import { safeExternalUrl } from "@/lib/mc-collection";
 
 interface Props {
   open: boolean;
@@ -109,6 +110,14 @@ export default function AddJobManuallyDialog({ open, onClose, sessionId, onCreat
   }
 
   async function save() {
+    if (applyUrl.trim() && !safeExternalUrl(applyUrl)) {
+      toast({
+        title: "That link doesn't look right",
+        description: "Use a full web address like https://company.com/careers/123, or leave it blank.",
+        variant: "destructive",
+      });
+      return;
+    }
     if (!company.trim() || !jobTitle.trim()) {
       toast({
         title: "Need company + title",
@@ -135,7 +144,7 @@ export default function AddJobManuallyDialog({ open, onClose, sessionId, onCreat
         job_title: jobTitle.trim(),
         company: company.trim(),
         location: location.trim() || null,
-        apply_url: applyUrl.trim() || null,
+        apply_url: safeExternalUrl(applyUrl),
         jd_md: jdMd.trim() || null,
         status: "saved",
       })

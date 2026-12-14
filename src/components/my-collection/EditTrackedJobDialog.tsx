@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
+import { safeExternalUrl } from "@/lib/mc-collection";
 import { Trash2 } from "lucide-react";
 
 export interface EditableTrackedJob {
@@ -60,6 +61,14 @@ export default function EditTrackedJobDialog({ open, onClose, job, onSaved, onDe
   }, [job]);
 
   async function save() {
+    if (applyUrl.trim() && !safeExternalUrl(applyUrl)) {
+      toast({
+        title: "That link doesn't look right",
+        description: "Use a full web address like https://company.com/careers/123, or leave it blank.",
+        variant: "destructive",
+      });
+      return;
+    }
     if (!job) return;
     if (!company.trim() || !jobTitle.trim()) {
       toast({
@@ -74,7 +83,7 @@ export default function EditTrackedJobDialog({ open, onClose, job, onSaved, onDe
       company: company.trim(),
       job_title: jobTitle.trim(),
       location: location.trim() || null,
-      apply_url: applyUrl.trim() || null,
+      apply_url: safeExternalUrl(applyUrl),
       jd_md: jdMd.trim() || null,
       notes: notes.trim() || null,
     };
