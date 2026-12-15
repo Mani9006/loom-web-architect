@@ -126,6 +126,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     initial.current?.activeJobHistory ?? [],
   );
   const [tailoringKey, setTailoringKey] = useState<string | null>(null);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
   const [tailoringStatus, setTailoringStatus] = useState<JobStatus | null>(null);
   const [addOpen, setAddOpen] = useState(false);
 
@@ -483,9 +484,36 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   }
 
   async function saveToBoard(job: FoundJob) {
+    const key = `${job.company}::${job.title}`;
+    if (savingKey || savedTitles.has(key)) return;
+    setSavingKey(key);
+    try {
+      await saveToBoardInner(job, key);
+    } finally {
+      setSavingKey(null);
+    }
+  }
+
+  async function saveToBoardInner(job: FoundJob, key: string) {
     const { data: userData } = await supabase.auth.getUser();
     if (!userData?.user) {
       toast({ title: "Not signed in", variant: "destructive" });
+      return;
+    }
+    // Avoid duplicate cards when the same job is already on this board
+    // (e.g. saved in an earlier search, or added manually).
+    const { data: existing } = await (supabase as any)
+      .from("mc_tracked_jobs")
+      .select("id")
+      .eq("session_id", sessionId)
+      .eq("company", job.company)
+      .eq("job_title", job.title)
+      .is("deleted_at", null)
+      .limit(1)
+      .maybeSingle();
+    if (existing?.id) {
+      setSavedTitles((s) => new Set(s).add(key));
+      toast({ title: "Already on your board", description: `${job.company} · ${job.title}` });
       return;
     }
     const { error } = await (supabase as any).from("mc_tracked_jobs").insert({
@@ -503,7 +531,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       toast({ title: "Couldn't save", description: error.message, variant: "destructive" });
       return;
     }
-    setSavedTitles((s) => new Set(s).add(`${job.company}::${job.title}`));
+    setSavedTitles((s) => new Set(s).add(key));
     toast({ title: "Saved to board", description: `${job.company} · ${job.title}` });
   }
 
@@ -515,6 +543,10 @@ export default function DiscoverTab({ sessionId, session }: Props) {
    */
   async function tailorFromDiscover(job: FoundJob) {
     const key = `${job.company}::${job.title}`;
+    if (tailoringKey) {
+      toast({ title: "One tailor at a time", description: "Wait for the current resume to finish, then try again." });
+      return;
+    }
     if (!job.summary || !job.summary.trim()) {
       toast({
         title: "AI didn't return a job description",
@@ -544,21 +576,20 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         toast({ title: "Not signed in", variant: "destructive" });
         return;
       }
-      let trackedJobId: string | null = null;
-      if (savedTitles.has(key)) {
-        // Already saved, find the existing row.
-        const { data: existing } = await (supabase as any)
-          .from("mc_tracked_jobs")
-          .select("id")
-          .eq("session_id", sessionId)
-          .eq("company", job.company)
-          .eq("job_title", job.title)
-          .is("deleted_at", null)
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
-        trackedJobId = existing?.id ?? null;
-      }
+      // Reuse an existing card for this job if there is one, so tailoring
+      // never creates a duplicate on the board.
+      const { data: existing } = await (supabase as any)
+        .from("mc_tracked_jobs")
+        .select("id")
+        .eq("session_id", sessionId)
+        .eq("company", job.company)
+        .eq("job_title", job.title)
+        .is("deleted_at", null)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      let trackedJobId: string | null = existing?.id ?? null;
+      if (trackedJobId) setSavedTitles((s) => new Set(s).add(key));
       if (!trackedJobId) {
         const { data: tracked, error: trackErr } = await (supabase as any)
           .from("mc_tracked_jobs")
@@ -830,7 +861,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     size="sm"
                     variant="default"
                     onClick={() => tailorFromDiscover(job)}
-                    disabled={tailoringKey === key}
+                    disabled={!!tailoringKey}
                     className="h-7 text-[11px]"
                   >
                     {tailoringKey === key ? (
@@ -851,7 +882,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     size="sm"
                     variant={isSaved ? "outline" : "ghost"}
                     onClick={() => saveToBoard(job)}
-                    disabled={isSaved || tailoringKey === key}
+                    disabled={isSaved || savingKey === key || tailoringKey === key}
                     className="h-7 text-[11px]"
                   >
                     {isSaved ? <BookmarkCheck className="w-3 h-3 mr-1" /> : <Bookmark className="w-3 h-3 mr-1" />}
