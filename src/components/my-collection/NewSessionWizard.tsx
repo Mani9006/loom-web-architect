@@ -175,7 +175,7 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
         .map((s) => s.trim())
         .filter(Boolean),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: Number.isFinite(Number(compTarget)) && Number(compTarget) > 0 ? Math.round(Number(compTarget)) : null,
       visa_status: visa,
     };
 
@@ -219,6 +219,13 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
                 placeholder="e.g. ML Engineer, financial services"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && name.trim()) {
+                    e.preventDefault();
+                    setStep(2);
+                  }
+                }}
+                maxLength={120}
                 autoFocus
               />
             </div>
@@ -276,6 +283,8 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
                 id="mc-comp"
                 placeholder="120000"
                 type="number"
+                min={0}
+                step={1000}
                 value={compTarget}
                 onChange={(e) => setCompTarget(e.target.value)}
               />

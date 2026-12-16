@@ -102,7 +102,7 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
         .map((s) => s.trim())
         .filter(Boolean),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: Number.isFinite(Number(compTarget)) && Number(compTarget) > 0 ? Math.round(Number(compTarget)) : null,
       visa_status: visa,
     };
     const updates = {
@@ -220,6 +220,8 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
             <Input
               id="mc-set-comp"
               type="number"
+              min={0}
+              step={1000}
               value={compTarget}
               onChange={(e) => setCompTarget(e.target.value)}
               disabled={saving}
