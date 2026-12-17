@@ -1,10 +1,18 @@
 import { z } from "zod";
 
 // ── Optional field schemas (empty string allowed) ──────────────────────────
-export const emailSchema = z.string().email("Invalid email format").or(z.literal(""));
-export const phoneSchema = z.string().regex(/^[+()\s\d-]*$/, "Invalid phone format").or(z.literal(""));
-export const urlSchema = z.string().url("Invalid URL").or(z.string().regex(/^[\w./-]+\.\w+/, "Invalid URL")).or(z.literal(""));
-export const linkedinSchema = z.string().regex(/linkedin\.com\/in\//, "Should be a LinkedIn profile URL").or(z.literal(""));
+// Built with refine() instead of unions so the user-facing message survives:
+// zod 4 collapses failed unions into a generic "Invalid input".
+const optional = (check: (v: string) => boolean, message: string) =>
+  z.string().refine((v) => v === "" || check(v), message);
+
+const isEmail = (v: string) => z.string().email().safeParse(v).success;
+const isUrl = (v: string) => z.string().url().safeParse(v).success || /^[\w./-]+\.\w+/.test(v);
+
+export const emailSchema = optional(isEmail, "Invalid email format");
+export const phoneSchema = optional((v) => /^[+()\s\d-]*$/.test(v), "Invalid phone format");
+export const urlSchema = optional(isUrl, "Invalid URL");
+export const linkedinSchema = optional((v) => /linkedin\.com\/in\//.test(v), "Should be a LinkedIn profile URL");
 
 // ── Required field schemas (empty string NOT allowed) ──────────────────────
 export const nameSchema = z.string().min(2, "Name must be at least 2 characters");
@@ -16,13 +24,13 @@ export const requiredEmailSchema = z.string().min(1, "Email is required").email(
 export function validateField(schema: z.ZodSchema, value: string): string | null {
   if (!value.trim()) return null;
   const result = schema.safeParse(value);
-  return result.success ? null : result.error.errors[0]?.message || "Invalid";
+  return result.success ? null : result.error.issues[0]?.message || "Invalid";
 }
 
 /** Validates a required field - does NOT skip empty strings */
 export function validateRequiredField(schema: z.ZodSchema, value: string): string | null {
   const result = schema.safeParse(value.trim());
-  return result.success ? null : result.error.errors[0]?.message || "Required";
+  return result.success ? null : result.error.issues[0]?.message || "Required";
 }
 
 // ── Experience entry validation ────────────────────────────────────────────
