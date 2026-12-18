@@ -28,6 +28,7 @@ import {
   type AIJob,
 } from "@/lib/mc-ai-jobs";
 import AddJobManuallyDialog from "./AddJobManuallyDialog";
+import { findDuplicateJob, toSafeHttpUrl } from "@/lib/mc-collection";
 
 // ── Persistence ─────────────────────────────────────────────────────────────
 // Discover state lives in sessionStorage so switching apps/tabs/refreshing the
@@ -126,6 +127,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     initial.current?.activeJobHistory ?? [],
   );
   const [tailoringKey, setTailoringKey] = useState<string | null>(null);
+  const savingKeys = useRef<Set<string>>(new Set());
   const [tailoringStatus, setTailoringStatus] = useState<JobStatus | null>(null);
   const [addOpen, setAddOpen] = useState(false);
 
@@ -483,9 +485,38 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   }
 
   async function saveToBoard(job: FoundJob) {
+    const key = `${job.company}::${job.title}`;
+    // Guard against double-clicks firing two inserts before state updates.
+    if (savingKeys.current.has(key)) return;
+    savingKeys.current.add(key);
+    try {
+      await saveToBoardInner(job, key);
+    } finally {
+      savingKeys.current.delete(key);
+    }
+  }
+
+  async function saveToBoardInner(job: FoundJob, key: string) {
     const { data: userData } = await supabase.auth.getUser();
     if (!userData?.user) {
       toast({ title: "Not signed in", variant: "destructive" });
+      return;
+    }
+    // savedTitles is local state and is lost on "New search", so also check
+    // the board itself, otherwise the same posting gets saved twice.
+    const { data: existingRows } = await (supabase as any)
+      .from("mc_tracked_jobs")
+      .select("id,company,job_title,apply_url")
+      .eq("session_id", sessionId)
+      .is("deleted_at", null);
+    const dup = findDuplicateJob(existingRows ?? [], {
+      company: job.company,
+      title: job.title,
+      apply_url: toSafeHttpUrl(job.apply_url),
+    });
+    if (dup) {
+      setSavedTitles((s) => new Set(s).add(key));
+      toast({ title: "Already on your board", description: `${job.company} · ${job.title}` });
       return;
     }
     const { error } = await (supabase as any).from("mc_tracked_jobs").insert({
@@ -495,7 +526,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       job_title: job.title,
       company: job.company,
       location: job.location ?? null,
-      apply_url: job.apply_url ?? null,
+      apply_url: toSafeHttpUrl(job.apply_url),
       jd_md: job.summary ?? null,
       status: "saved",
     });
@@ -503,7 +534,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       toast({ title: "Couldn't save", description: error.message, variant: "destructive" });
       return;
     }
-    setSavedTitles((s) => new Set(s).add(`${job.company}::${job.title}`));
+    setSavedTitles((s) => new Set(s).add(key));
     toast({ title: "Saved to board", description: `${job.company} · ${job.title}` });
   }
 
@@ -545,19 +576,21 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         return;
       }
       let trackedJobId: string | null = null;
-      if (savedTitles.has(key)) {
-        // Already saved, find the existing row.
-        const { data: existing } = await (supabase as any)
+      {
+        // Reuse an existing card for this posting (saved earlier, or saved in
+        // a previous search) instead of creating a duplicate.
+        const { data: existingRows } = await (supabase as any)
           .from("mc_tracked_jobs")
-          .select("id")
+          .select("id,company,job_title,apply_url")
           .eq("session_id", sessionId)
-          .eq("company", job.company)
-          .eq("job_title", job.title)
           .is("deleted_at", null)
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
-        trackedJobId = existing?.id ?? null;
+          .order("created_at", { ascending: false });
+        const dup = findDuplicateJob<{ id: string; company: string; job_title: string; apply_url: string | null }>(
+          existingRows ?? [],
+          { company: job.company, title: job.title, apply_url: toSafeHttpUrl(job.apply_url) },
+        );
+        trackedJobId = dup?.id ?? null;
+        if (dup) setSavedTitles((s) => new Set(s).add(key));
       }
       if (!trackedJobId) {
         const { data: tracked, error: trackErr } = await (supabase as any)
@@ -569,7 +602,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
             job_title: job.title,
             company: job.company,
             location: job.location ?? null,
-            apply_url: job.apply_url ?? null,
+            apply_url: toSafeHttpUrl(job.apply_url),
             jd_md: job.summary,
             status: "saved",
           })
@@ -857,9 +890,9 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     {isSaved ? <BookmarkCheck className="w-3 h-3 mr-1" /> : <Bookmark className="w-3 h-3 mr-1" />}
                     {isSaved ? "Saved" : "Save only"}
                   </Button>
-                  {job.apply_url && (
+                  {toSafeHttpUrl(job.apply_url) && (
                     <Button asChild size="sm" variant="outline" className="h-7 text-[11px]">
-                      <a href={job.apply_url} target="_blank" rel="noopener noreferrer">
+                      <a href={toSafeHttpUrl(job.apply_url) ?? undefined} target="_blank" rel="noopener noreferrer">
                         <ExternalLink className="w-3 h-3 mr-1" /> Open
                       </a>
                     </Button>

@@ -17,6 +17,7 @@ import {
   Bookmark, MapPin, DollarSign, Globe, X, FileText, Sparkles, Zap, BarChart3, ExternalLink,
 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
+import { toSafeHttpUrl } from "@/lib/mc-collection";
 import { cn } from "@/lib/utils";
 import { useToast } from "@/hooks/use-toast";
 import { trackProductEvent } from "@/lib/product-analytics";
@@ -636,7 +637,7 @@ export default function JobTracker() {
                     )}
                     {job.apply_url && (
                       <Button variant="ghost" size="sm" className="gap-1.5" asChild>
-                        <a href={job.apply_url} target="_blank" rel="noreferrer noopener">Employer portal <ExternalLink className="h-3.5 w-3.5" /></a>
+                        <a href={toSafeHttpUrl(job.apply_url) ?? undefined} target="_blank" rel="noreferrer noopener">Employer portal <ExternalLink className="h-3.5 w-3.5" /></a>
                       </Button>
                     )}
                     <span className="ml-auto text-[10px] text-rp-ink-3">
