@@ -27,6 +27,7 @@ import {
   type JobStatus,
   type AIJob,
 } from "@/lib/mc-ai-jobs";
+import { jobKey, safeExternalUrl } from "@/lib/my-collection";
 import AddJobManuallyDialog from "./AddJobManuallyDialog";
 
 // ── Persistence ─────────────────────────────────────────────────────────────
@@ -128,6 +129,30 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   const [tailoringKey, setTailoringKey] = useState<string | null>(null);
   const [tailoringStatus, setTailoringStatus] = useState<JobStatus | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  /** jobKey()s of cards already on this session's board (not trashed). */
+  const [boardKeys, setBoardKeys] = useState<Set<string>>(new Set());
+
+  // Reflect what's actually on the board, so "Saved" state survives cleared
+  // storage and jobs added from other tabs aren't saved twice.
+  async function refreshBoardKeys() {
+    const { data, error } = await (supabase as any)
+      .from("mc_tracked_jobs")
+      .select("company,job_title")
+      .eq("session_id", sessionId)
+      .is("deleted_at", null);
+    if (error) return;
+    setBoardKeys(
+      new Set(((data ?? []) as { company: string; job_title: string }[]).map((r) => jobKey(r.company, r.job_title))),
+    );
+  }
+  useEffect(() => {
+    void refreshBoardKeys();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
+
+  const isOnBoard = (job: FoundJob) =>
+    savedTitles.has(`${job.company}::${job.title}`) || boardKeys.has(jobKey(job.company, job.title));
 
   // Ties every waitForJob/runOnLocalWorker call below to this component
   // instance's lifetime, so a tab switch that unmounts DiscoverTab (Radix
@@ -384,12 +409,19 @@ export default function DiscoverTab({ sessionId, session }: Props) {
           title: String(j.title ?? "").trim(),
           company: String(j.company ?? "").trim(),
           location: j.location ? String(j.location) : undefined,
-          apply_url: j.apply_url ? String(j.apply_url) : undefined,
+          // AI/web-scraped URLs are untrusted: keep only http(s) links.
+          apply_url: safeExternalUrl(j.apply_url ? String(j.apply_url) : null) ?? undefined,
           summary: j.summary ? String(j.summary) : undefined,
-          fit_score: typeof j.fit_score === "number" ? j.fit_score : undefined,
+          fit_score: typeof j.fit_score === "number" ? j.fit_score : Number(j.fit_score) || undefined,
           fit_reason: j.fit_reason ? String(j.fit_reason) : undefined,
         }))
-        .filter((j) => j.title && j.company);
+        .filter((j) => j.title && j.company)
+        // Drop duplicate postings the model sometimes returns from several sources.
+        .filter((j, i, arr) => arr.findIndex((o) => jobKey(o.company, o.title) === jobKey(j.company, j.title)) === i)
+        // Strongest fits first; stable for equal/missing scores.
+        .map((j, i) => ({ j, i }))
+        .sort((a, b) => (b.j.fit_score ?? 0) - (a.j.fit_score ?? 0) || a.i - b.i)
+        .map(({ j }) => j);
 
       setFoundJobs(jobs);
       setClarification(null);
@@ -482,10 +514,44 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     await runSearch(newHistory);
   }
 
+  /** Finds a non-trashed board card for this company + title, if any. */
+  async function findExistingCard(job: FoundJob): Promise<string | null> {
+    const { data } = await (supabase as any)
+      .from("mc_tracked_jobs")
+      .select("id,company,job_title")
+      .eq("session_id", sessionId)
+      // Escape LIKE wildcards so "%" or "_" in a name match literally.
+      .ilike("company", job.company.trim().replace(/[\\%_]/g, (c) => `\\${c}`))
+      .is("deleted_at", null)
+      .order("created_at", { ascending: false })
+      .limit(25);
+    const match = ((data ?? []) as { id: string; company: string; job_title: string }[]).find(
+      (r) => jobKey(r.company, r.job_title) === jobKey(job.company, job.title),
+    );
+    return match?.id ?? null;
+  }
+
   async function saveToBoard(job: FoundJob) {
+    const key = `${job.company}::${job.title}`;
+    if (savingKey === key) return;
+    setSavingKey(key);
+    try {
+      await saveToBoardInner(job);
+    } finally {
+      setSavingKey(null);
+    }
+  }
+
+  async function saveToBoardInner(job: FoundJob) {
     const { data: userData } = await supabase.auth.getUser();
     if (!userData?.user) {
       toast({ title: "Not signed in", variant: "destructive" });
+      return;
+    }
+    if (await findExistingCard(job)) {
+      setSavedTitles((s) => new Set(s).add(`${job.company}::${job.title}`));
+      setBoardKeys((s) => new Set(s).add(jobKey(job.company, job.title)));
+      toast({ title: "Already on your board", description: `${job.company} · ${job.title}` });
       return;
     }
     const { error } = await (supabase as any).from("mc_tracked_jobs").insert({
@@ -504,6 +570,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       return;
     }
     setSavedTitles((s) => new Set(s).add(`${job.company}::${job.title}`));
+    setBoardKeys((s) => new Set(s).add(jobKey(job.company, job.title)));
     toast({ title: "Saved to board", description: `${job.company} · ${job.title}` });
   }
 
@@ -544,21 +611,9 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         toast({ title: "Not signed in", variant: "destructive" });
         return;
       }
-      let trackedJobId: string | null = null;
-      if (savedTitles.has(key)) {
-        // Already saved, find the existing row.
-        const { data: existing } = await (supabase as any)
-          .from("mc_tracked_jobs")
-          .select("id")
-          .eq("session_id", sessionId)
-          .eq("company", job.company)
-          .eq("job_title", job.title)
-          .is("deleted_at", null)
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
-        trackedJobId = existing?.id ?? null;
-      }
+      // Reuse an existing card (saved earlier, from another tab, or added
+      // manually) instead of creating a duplicate on the board.
+      let trackedJobId: string | null = await findExistingCard(job);
       if (!trackedJobId) {
         const { data: tracked, error: trackErr } = await (supabase as any)
           .from("mc_tracked_jobs")
@@ -579,8 +634,9 @@ export default function DiscoverTab({ sessionId, session }: Props) {
           throw new Error(trackErr?.message || "Couldn't save card before tailoring");
         }
         trackedJobId = tracked.id;
-        setSavedTitles((s) => new Set(s).add(key));
       }
+      setSavedTitles((s) => new Set(s).add(key));
+      setBoardKeys((s) => new Set(s).add(jobKey(job.company, job.title)));
 
       // 2. Build the tailor prompt, same anti-fabrication rules as BoardTab.
       const prompt = [
@@ -797,10 +853,10 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       <div className="space-y-2">
         {foundJobs.map((job, idx) => {
           const key = `${job.company}::${job.title}`;
-          const isSaved = savedTitles.has(key);
+          const isSaved = isOnBoard(job);
           return (
             <Card key={`${key}::${idx}`} className="p-4">
-              <div className="flex items-start gap-3">
+              <div className="flex flex-col sm:flex-row sm:items-start gap-3">
                 <div className="flex-1 min-w-0">
                   <div className="flex items-start gap-2 flex-wrap">
                     <h4 className="font-medium text-[14px] leading-snug">{job.title}</h4>
@@ -825,7 +881,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     </p>
                   )}
                 </div>
-                <div className="flex flex-col gap-1.5 shrink-0 min-w-[8rem]">
+                <div className="flex flex-row flex-wrap sm:flex-col gap-1.5 shrink-0 sm:min-w-[8rem]">
                   <Button
                     size="sm"
                     variant="default"
@@ -851,15 +907,15 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     size="sm"
                     variant={isSaved ? "outline" : "ghost"}
                     onClick={() => saveToBoard(job)}
-                    disabled={isSaved || tailoringKey === key}
+                    disabled={isSaved || tailoringKey === key || savingKey === key}
                     className="h-7 text-[11px]"
                   >
                     {isSaved ? <BookmarkCheck className="w-3 h-3 mr-1" /> : <Bookmark className="w-3 h-3 mr-1" />}
-                    {isSaved ? "Saved" : "Save only"}
+                    {isSaved ? "On board" : savingKey === key ? "Saving…" : "Save only"}
                   </Button>
-                  {job.apply_url && (
+                  {safeExternalUrl(job.apply_url) && (
                     <Button asChild size="sm" variant="outline" className="h-7 text-[11px]">
-                      <a href={job.apply_url} target="_blank" rel="noopener noreferrer">
+                      <a href={safeExternalUrl(job.apply_url)!} target="_blank" rel="noopener noreferrer">
                         <ExternalLink className="w-3 h-3 mr-1" /> Open
                       </a>
                     </Button>
@@ -884,7 +940,10 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         open={addOpen}
         onClose={() => setAddOpen(false)}
         sessionId={sessionId}
-        onCreated={() => setAddOpen(false)}
+        onCreated={() => {
+          setAddOpen(false);
+          void refreshBoardKeys();
+        }}
       />
     </div>
   );
