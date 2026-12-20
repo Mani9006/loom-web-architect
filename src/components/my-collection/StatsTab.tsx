@@ -3,6 +3,7 @@ import { Card } from "@/components/ui/card";
 import { BarChart3, Briefcase, FileText, Star } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
+import { computeFunnel } from "@/lib/my-collection";
 
 interface StatusCounts {
   total: number;
@@ -12,6 +13,7 @@ interface StatusCounts {
   offer: number;
   rejected: number;
   resumes: number;
+  responseRate: number | null;
 }
 
 const EMPTY_COUNTS: StatusCounts = {
@@ -22,6 +24,7 @@ const EMPTY_COUNTS: StatusCounts = {
   offer: 0,
   rejected: 0,
   resumes: 0,
+  responseRate: null,
 };
 
 export default function StatsTab({ sessionId }: { sessionId: string }) {
@@ -37,7 +40,7 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
         const [jobsResult, resumesResult] = await Promise.all([
           (supabase as any)
             .from("mc_tracked_jobs")
-            .select("status")
+            .select("status,applied_at")
             .eq("session_id", sessionId)
             .is("deleted_at", null),
           (supabase as any)
@@ -51,17 +54,20 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
         if (jobsResult.error) throw new Error(jobsResult.error.message);
         if (resumesResult.error) throw new Error(resumesResult.error.message);
 
-        const rows: { status: string }[] = jobsResult.data ?? [];
-        const tally = (s: string) => rows.filter((r) => r.status === s).length;
+        const rows: { status: string; applied_at: string | null }[] = jobsResult.data ?? [];
+        // Funnel semantics: a card in Interview/Offer still counts as an
+        // application, so the response rate can't exceed 100%.
+        const f = computeFunnel(rows);
 
         setCounts({
-          total: rows.length,
-          saved: tally("saved"),
-          applied: tally("applied"),
-          interview: tally("interview") + tally("take_home"),
-          offer: tally("offer"),
-          rejected: tally("rejected"),
+          total: f.total,
+          saved: f.saved,
+          applied: f.applied,
+          interview: f.interviews,
+          offer: f.offers,
+          rejected: f.rejected,
           resumes: resumesResult.count ?? 0,
+          responseRate: f.responseRate,
         });
       } catch (e) {
         if (cancelled) return;
@@ -79,10 +85,7 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
     };
   }, [sessionId]);
 
-  const responseRate =
-    counts.applied > 0
-      ? Math.round(((counts.interview + counts.offer) / counts.applied) * 100)
-      : null;
+  const responseRate = counts.responseRate;
 
   return (
     <div className="space-y-4">
