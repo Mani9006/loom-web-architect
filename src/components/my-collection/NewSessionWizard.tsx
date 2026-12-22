@@ -16,6 +16,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
+import { parseCompTarget, splitList } from "@/lib/my-collection";
+
+/** Radix Select can't use "" as an item value, so "no resume" gets a sentinel. */
+const NO_RESUME = "__none__";
 
 interface Resume {
   id: string;
@@ -27,6 +31,8 @@ interface Props {
   open: boolean;
   onClose: () => void;
   onCreated: (id: string) => void;
+  /** True when the user already has the maximum number of active sessions. */
+  atCap?: boolean;
 }
 
 const DRAFT_KEY = "mc:new-session-wizard-draft:v1";
@@ -80,7 +86,7 @@ function clearDraft() {
   }
 }
 
-export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
+export default function NewSessionWizard({ open, onClose, onCreated, atCap = false }: Props) {
   const { toast } = useToast();
   const initial = useRef<Draft>(readDraft());
   const [step, setStep] = useState<number>(initial.current.step);
@@ -146,6 +152,19 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
   async function createSession() {
     if (!name.trim()) {
       toast({ title: "Session needs a name" });
+      setStep(1);
+      return;
+    }
+    if (atCap) {
+      toast({
+        title: "Reached active session limit",
+        description: "Archive one of your active sessions before creating another.",
+        variant: "destructive",
+      });
+      return;
+    }
+    if (compTarget.trim() && parseCompTarget(compTarget) === null) {
+      toast({ title: "Target comp must be a positive number", variant: "destructive" });
       return;
     }
     setSubmitting(true);
@@ -166,16 +185,10 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
     }
 
     const targetProfile = {
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: splitList(targetRolesText),
+      target_locations: splitList(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: parseCompTarget(compTarget),
       visa_status: visa,
     };
 
@@ -184,7 +197,7 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
       .insert({
         user_id: userData.user.id,
         name: name.trim(),
-        master_resume_id: resumeId || null,
+        master_resume_id: resumeId && resumeId !== NO_RESUME ? resumeId : null,
         target_profile: targetProfile,
       })
       .select("id")
@@ -219,6 +232,13 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
                 placeholder="e.g. ML Engineer, financial services"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && name.trim()) {
+                    e.preventDefault();
+                    setStep(2);
+                  }
+                }}
+                maxLength={120}
                 autoFocus
               />
             </div>
@@ -229,6 +249,7 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
                   <SelectValue placeholder="Choose a resume" />
                 </SelectTrigger>
                 <SelectContent>
+                  <SelectItem value={NO_RESUME}>None, use my most recent resume</SelectItem>
                   {resumes.map((r) => (
                     <SelectItem key={r.id} value={r.id}>
                       {r.title || "(untitled)"}
@@ -275,7 +296,7 @@ export default function NewSessionWizard({ open, onClose, onCreated }: Props) {
               <Input
                 id="mc-comp"
                 placeholder="120000"
-                type="number"
+                inputMode="numeric"
                 value={compTarget}
                 onChange={(e) => setCompTarget(e.target.value)}
               />

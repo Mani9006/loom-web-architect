@@ -35,9 +35,19 @@ serve(async (req) => {
       });
     }
 
-    const { bullet, jobTitle, company } = await req.json();
+    const body = await req.json().catch(() => ({}));
+    // `line` is accepted as an alias for older My Collection clients.
+    const bullet = typeof body.bullet === "string" ? body.bullet : typeof body.line === "string" ? body.line : "";
+    const jobTitle = typeof body.jobTitle === "string" ? body.jobTitle : "";
+    const company = typeof body.company === "string" ? body.company : "";
+    const MODE_HINTS: Record<string, string> = {
+      tighten: "Focus on making it shorter and punchier without losing meaning or facts.",
+      keywords: "Focus on working in relevant, ATS-friendly industry keywords the original already supports.",
+      voice: "Keep the candidate's original voice and wording style; make light, natural edits only.",
+    };
+    const modeHint = typeof body.mode === "string" ? MODE_HINTS[body.mode] ?? "" : "";
 
-    if (!bullet) {
+    if (!bullet.trim()) {
       return new Response(JSON.stringify({ error: "Bullet text is required" }), {
         status: 400,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -55,12 +65,13 @@ Each version should:
 - Include quantifiable metrics where possible
 - Be concise (under 25 words)
 - Be ATS-optimized with relevant keywords
+- Never invent employers, numbers, tools, or results that are not implied by the original
 
 Return ONLY a JSON object: {"suggestions": ["improved bullet 1", "improved bullet 2", "improved bullet 3"]}`,
         },
         {
           role: "user",
-          content: `Improve this bullet point for a ${jobTitle || "professional"} role at ${company || "a company"}:\n\n"${bullet}"`,
+          content: `Improve this bullet point for a ${jobTitle || "professional"} role at ${company || "a company"}:${modeHint ? `\n${modeHint}` : ""}\n\n"${bullet.slice(0, 2000)}"`,
         },
       ],
       { maxTokens: 500, temperature: 0.7 },

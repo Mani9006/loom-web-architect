@@ -24,6 +24,10 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/hooks/use-toast";
 import { Archive } from "lucide-react";
+import { parseCompTarget, splitList } from "@/lib/my-collection";
+
+/** Radix Select can't use "" as an item value, so "no resume" gets a sentinel. */
+const NO_RESUME = "__none__";
 
 interface Resume {
   id: string;
@@ -69,7 +73,7 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
     if (!open) return;
     const tp = (session.target_profile ?? {}) as Record<string, unknown>;
     setName(session.name ?? "");
-    setResumeId(session.master_resume_id ?? "");
+    setResumeId(session.master_resume_id ?? NO_RESUME);
     setTargetRolesText(((tp.target_roles as string[]) ?? []).join(", "));
     setLocationsText(((tp.target_locations as string[]) ?? []).join(", "));
     setRemoteOnly(!!tp.remote_only);
@@ -90,24 +94,22 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
       toast({ title: "Session needs a name", variant: "destructive" });
       return;
     }
+    if (compTarget.trim() && parseCompTarget(compTarget) === null) {
+      toast({ title: "Target comp must be a positive number", variant: "destructive" });
+      return;
+    }
     setSaving(true);
     const targetProfile = {
       ...(session.target_profile ?? {}),
-      target_roles: targetRolesText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      target_locations: locationsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      target_roles: splitList(targetRolesText),
+      target_locations: splitList(locationsText),
       remote_only: remoteOnly,
-      comp_target: compTarget ? Number(compTarget) : null,
+      comp_target: parseCompTarget(compTarget),
       visa_status: visa,
     };
     const updates = {
       name: name.trim(),
-      master_resume_id: resumeId || null,
+      master_resume_id: resumeId && resumeId !== NO_RESUME ? resumeId : null,
       target_profile: targetProfile,
     };
     const { error } = await (supabase as any)
@@ -170,6 +172,7 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
                 <SelectValue placeholder="None, pick a resume" />
               </SelectTrigger>
               <SelectContent>
+                <SelectItem value={NO_RESUME}>None, use my most recent resume</SelectItem>
                 {resumes.map((r) => (
                   <SelectItem key={r.id} value={r.id}>
                     {r.title || "(untitled)"}
@@ -219,7 +222,7 @@ export default function SessionSettingsDialog({ open, onClose, session, onSaved,
             <Label htmlFor="mc-set-comp">Target total comp ($, optional)</Label>
             <Input
               id="mc-set-comp"
-              type="number"
+              inputMode="numeric"
               value={compTarget}
               onChange={(e) => setCompTarget(e.target.value)}
               disabled={saving}

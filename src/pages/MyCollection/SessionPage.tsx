@@ -16,6 +16,10 @@ import TrashDialog from "@/components/my-collection/TrashDialog";
 import ApplicationInboxTab from "@/components/my-collection/ApplicationInboxTab";
 import { toUserFacingError } from "@/lib/user-facing-error";
 
+const TABS = ["discover", "resumes", "board", "inbox", "stats"] as const;
+const isTab = (v: string | null | undefined): v is (typeof TABS)[number] =>
+  !!v && (TABS as readonly string[]).includes(v);
+
 interface MCSession {
   id: string;
   name: string;
@@ -33,17 +37,18 @@ export default function SessionPage() {
   const { toast } = useToast();
   const [session, setSession] = useState<MCSession | null>(null);
   const [loading, setLoading] = useState(true);
+  const [reloadKey, setReloadKey] = useState(0);
   const [tab, setTab] = useState<string>(() => {
     // A ?tab= query param (e.g. from BoardTab's "View tailored resume" link)
     // takes priority so deep links land on the right tab.
     const fromQuery = searchParams.get("tab");
-    if (fromQuery) return fromQuery;
+    if (isTab(fromQuery)) return fromQuery;
     // Otherwise restore the active tab on remount (tab switches, browser
     // back/forward) so a tab-app switch doesn't reset the user to "discover".
     if (typeof window === "undefined") return "discover";
     try {
       const stored = sessionStorage.getItem(`mc:active-tab:${window.location.pathname}`);
-      return stored || "discover";
+      return isTab(stored) ? stored : "discover";
     } catch {
       return "discover";
     }
@@ -68,7 +73,7 @@ export default function SessionPage() {
   // mount via useState's initializer.
   useEffect(() => {
     const fromQuery = searchParams.get("tab");
-    if (fromQuery && fromQuery !== tab) setTab(fromQuery);
+    if (isTab(fromQuery) && fromQuery !== tab) setTab(fromQuery);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
 
@@ -78,6 +83,8 @@ export default function SessionPage() {
     let hadInitialLoad = false;
     (async () => {
       setLoading(true);
+      // Never show the previous session's data under a new URL.
+      setSession((cur) => (cur?.id === sessionId ? cur : null));
       const { data, error } = await supabase
         .from("mc_sessions")
         .select("*")
@@ -120,7 +127,22 @@ export default function SessionPage() {
     // re-fire on every render, which on tab focus produces a flash and
     // can navigate the user away on a transient RLS hiccup.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]);
+  }, [sessionId, reloadKey]);
+
+  if (!loading && !session) {
+    return (
+      <div className="container max-w-7xl mx-auto py-16 px-4 text-center" role="alert">
+        <h1 className="text-lg font-medium">This session couldn't be loaded</h1>
+        <p className="text-sm text-muted-foreground mt-1 mb-4">Check your connection and try again.</p>
+        <div className="flex justify-center gap-2">
+          <Button onClick={() => setReloadKey((k) => k + 1)}>Try again</Button>
+          <Button asChild variant="outline">
+            <Link to="/my-collection">Back to My Collection</Link>
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   if (loading || !session) {
     return (
@@ -142,12 +164,12 @@ export default function SessionPage() {
           </Link>
         </Button>
       </div>
-      <div className="flex items-center justify-between mb-5">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{session.name}</h1>
+      <div className="flex flex-wrap items-start justify-between gap-3 mb-5">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-semibold tracking-tight break-words">{session.name}</h1>
           <p className="text-xs text-muted-foreground mt-1">Job discovery, tailored resumes, applications, and replies in one workspace.</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <WorkerStatusBadge />
           <Button variant="outline" size="sm" onClick={() => setTrashOpen(true)}>
             <Trash2 className="w-3.5 h-3.5 mr-1" /> Trash
@@ -168,21 +190,21 @@ export default function SessionPage() {
           if (searchParams.toString()) setSearchParams({}, { replace: true });
         }}
       >
-        <TabsList className="grid h-auto w-full max-w-3xl grid-cols-5">
-          <TabsTrigger value="discover" className="gap-2">
-            <Search className="w-4 h-4" /> Discover
+        <TabsList className="grid h-auto w-full max-w-3xl grid-cols-5 [&>button]:px-1 sm:[&>button]:px-3 [&>button]:text-xs sm:[&>button]:text-sm">
+          <TabsTrigger value="discover" className="gap-1.5">
+            <Search className="hidden sm:block w-4 h-4" /> Discover
           </TabsTrigger>
-          <TabsTrigger value="resumes" className="gap-2">
-            <FileText className="w-4 h-4" /> Resumes
+          <TabsTrigger value="resumes" className="gap-1.5">
+            <FileText className="hidden sm:block w-4 h-4" /> Resumes
           </TabsTrigger>
-          <TabsTrigger value="board" className="gap-2">
-            <Columns3 className="w-4 h-4" /> Board
+          <TabsTrigger value="board" className="gap-1.5">
+            <Columns3 className="hidden sm:block w-4 h-4" /> Board
           </TabsTrigger>
-          <TabsTrigger value="inbox" className="gap-2">
-            <Inbox className="w-4 h-4" /> Inbox
+          <TabsTrigger value="inbox" className="gap-1.5">
+            <Inbox className="hidden sm:block w-4 h-4" /> Inbox
           </TabsTrigger>
-          <TabsTrigger value="stats" className="gap-2">
-            <BarChart3 className="w-4 h-4" /> Stats
+          <TabsTrigger value="stats" className="gap-1.5">
+            <BarChart3 className="hidden sm:block w-4 h-4" /> Stats
           </TabsTrigger>
         </TabsList>
 
