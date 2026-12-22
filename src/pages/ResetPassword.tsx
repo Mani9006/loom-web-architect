@@ -33,7 +33,7 @@ export default function ResetPassword() {
   const validateForm = () => {
     const newErrors: { password?: string; confirm?: string } = {};
     const result = passwordSchema.safeParse(password);
-    if (!result.success) newErrors.password = result.error.errors[0].message;
+    if (!result.success) newErrors.password = result.error.issues[0].message;
     if (password !== confirmPassword) newErrors.confirm = "Passwords do not match";
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
