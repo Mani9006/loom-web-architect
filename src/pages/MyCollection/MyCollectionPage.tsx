@@ -13,6 +13,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useToast } from "@/hooks/use-toast";
+import LoadErrorCard from "@/components/my-collection/LoadErrorCard";
 import NewSessionWizard from "@/components/my-collection/NewSessionWizard";
 import { computeCollectionStats } from "@/lib/my-collection";
 
@@ -49,20 +50,24 @@ export default function MyCollectionPage() {
   const [sessions, setSessions] = useState<MCSession[]>([]);
   const [statsMap, setStatsMap] = useState<Record<string, SessionStats>>({});
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const navigate = useNavigate();
   const { toast } = useToast();
 
   async function loadSessions() {
-    setLoading(true);
+    // Only show the full-page loader when there is nothing on screen yet.
+    if (sessions.length === 0) setLoading(true);
     const { data, error } = await (supabase as any)
       .from("mc_sessions")
       .select("*")
       .order("updated_at", { ascending: false });
     if (error) {
+      setLoadError(true);
       toast({ title: "Couldn't load sessions", description: error.message, variant: "destructive" });
     } else {
+      setLoadError(false);
       const rows: MCSession[] = data ?? [];
       setSessions(rows);
       // Load per-session job counts in parallel, non-blocking.
@@ -74,11 +79,12 @@ export default function MyCollectionPage() {
   async function loadStats(sessionIds: string[]) {
     if (sessionIds.length === 0) return;
     try {
-      const { data } = await (supabase as any)
+      const { data, error } = await (supabase as any)
         .from("mc_tracked_jobs")
         .select("session_id,status,applied_at")
         .in("session_id", sessionIds)
         .is("deleted_at", null);
+      if (error) throw new Error(error.message);
       const rows: { session_id: string; status: string; applied_at: string | null }[] = data ?? [];
       const grouped = new Map<string, typeof rows>();
       for (const row of rows) {
@@ -214,6 +220,8 @@ export default function MyCollectionPage() {
 
       {loading ? (
         <div className="text-sm text-muted-foreground py-12 text-center">Loading…</div>
+      ) : loadError && sessions.length === 0 ? (
+        <LoadErrorCard what="your sessions" onRetry={loadSessions} />
       ) : activeSessions.length === 0 && archivedSessions.length === 0 ? (
         <Card className="p-12 text-center border-dashed">
           <Briefcase className="w-12 h-12 mx-auto text-muted-foreground/50 mb-3" />

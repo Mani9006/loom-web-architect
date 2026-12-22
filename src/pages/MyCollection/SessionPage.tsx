@@ -37,6 +37,7 @@ export default function SessionPage() {
   const { toast } = useToast();
   const [session, setSession] = useState<MCSession | null>(null);
   const [loading, setLoading] = useState(true);
+  const [reloadKey, setReloadKey] = useState(0);
   const [tab, setTab] = useState<string>(() => {
     // A ?tab= query param (e.g. from BoardTab's "View tailored resume" link)
     // takes priority so deep links land on the right tab.
@@ -82,6 +83,8 @@ export default function SessionPage() {
     let hadInitialLoad = false;
     (async () => {
       setLoading(true);
+      // Never show the previous session's data under a new URL.
+      setSession((cur) => (cur?.id === sessionId ? cur : null));
       const { data, error } = await supabase
         .from("mc_sessions")
         .select("*")
@@ -124,7 +127,22 @@ export default function SessionPage() {
     // re-fire on every render, which on tab focus produces a flash and
     // can navigate the user away on a transient RLS hiccup.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]);
+  }, [sessionId, reloadKey]);
+
+  if (!loading && !session) {
+    return (
+      <div className="container max-w-7xl mx-auto py-16 px-4 text-center" role="alert">
+        <h1 className="text-lg font-medium">This session couldn't be loaded</h1>
+        <p className="text-sm text-muted-foreground mt-1 mb-4">Check your connection and try again.</p>
+        <div className="flex justify-center gap-2">
+          <Button onClick={() => setReloadKey((k) => k + 1)}>Try again</Button>
+          <Button asChild variant="outline">
+            <Link to="/my-collection">Back to My Collection</Link>
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   if (loading || !session) {
     return (

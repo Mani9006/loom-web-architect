@@ -4,6 +4,8 @@ import {
   buildTailorPrompt,
   cleanTailoredMarkdown,
   computeCollectionStats,
+  countsAsApplied,
+  escapeLike,
   jobKey,
   matchesJobQuery,
   parseCompTarget,
@@ -11,6 +13,7 @@ import {
   safeFileName,
   sortByFit,
   splitList,
+  statusUpdates,
 } from "@/lib/my-collection";
 
 describe("computeCollectionStats", () => {
@@ -146,5 +149,31 @@ describe("sortByFit / matchesJobQuery", () => {
     expect(matchesJobQuery(job, "sam")).toBe(true);
     expect(matchesJobQuery(job, "google")).toBe(false);
     expect(matchesJobQuery(job, "  ")).toBe(true);
+  });
+});
+
+describe("card status transitions", () => {
+  const now = new Date("2026-12-22T10:00:00Z");
+
+  it("stamps applied_at when a card skips straight past Applied", () => {
+    expect(statusUpdates({ status: "saved" }, "interview", now)).toEqual({
+      status: "interview",
+      applied_at: now.toISOString(),
+    });
+  });
+
+  it("keeps an existing applied date and never stamps non-application moves", () => {
+    expect(statusUpdates({ status: "applied", applied_at: "2026-12-01" }, "offer", now)).toEqual({ status: "offer" });
+    expect(statusUpdates({ status: "saved" }, "withdrawn", now)).toEqual({ status: "withdrawn" });
+  });
+
+  it("does not count a card moved back to Saved as an application", () => {
+    expect(countsAsApplied({ status: "saved", applied_at: "2026-12-01" })).toBe(false);
+    expect(countsAsApplied({ status: "rejected", applied_at: "2026-12-01" })).toBe(true);
+    expect(countsAsApplied({ status: "rejected", applied_at: null })).toBe(false);
+  });
+
+  it("escapes LIKE wildcards in company names", () => {
+    expect(escapeLike("100% A_B\\C")).toBe("100\\% A\\_B\\\\C");
   });
 });

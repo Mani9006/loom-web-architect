@@ -30,6 +30,8 @@ export const TRACKED_STATUSES: readonly TrackedStatus[] = [
 
 /** Statuses that can only be reached after the user has applied. */
 const POST_APPLY_STATUSES = new Set<string>(["applied", "viewed", "interview", "take_home", "offer"]);
+/** Statuses where the user has not applied (or moved the card back). */
+const PRE_APPLY_STATUSES = new Set<string>(["discovered", "saved"]);
 /** Statuses that mean the application reached an interview stage or beyond. */
 const INTERVIEW_STATUSES = new Set<string>(["interview", "take_home", "offer"]);
 
@@ -54,6 +56,31 @@ export interface CollectionStats {
   responseRate: number | null;
 }
 
+/** True when a card represents a submitted application. A card moved back to
+ *  Discovered/Saved doesn't count, even though it keeps its applied date. */
+export function countsAsApplied(row: StatRow): boolean {
+  if (POST_APPLY_STATUSES.has(row.status)) return true;
+  return !!row.applied_at && !PRE_APPLY_STATUSES.has(row.status);
+}
+
+/** Fields to write when a card moves to `status`. Moving straight to Viewed,
+ *  Interview, etc. implies an application, so the applied date is stamped. */
+export function statusUpdates(
+  current: StatRow,
+  status: TrackedStatus,
+  now: Date = new Date(),
+): { status: TrackedStatus; applied_at?: string } {
+  if (POST_APPLY_STATUSES.has(status) && !current.applied_at) {
+    return { status, applied_at: now.toISOString() };
+  }
+  return { status };
+}
+
+/** Escapes LIKE wildcards so an ilike filter matches the text literally. */
+export function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
 export function computeCollectionStats(rows: readonly StatRow[]): CollectionStats {
   let saved = 0;
   let applied = 0;
@@ -63,7 +90,7 @@ export function computeCollectionStats(rows: readonly StatRow[]): CollectionStat
   for (const row of rows) {
     const status = row.status;
     if (status === "saved") saved++;
-    if (POST_APPLY_STATUSES.has(status) || row.applied_at) applied++;
+    if (countsAsApplied(row)) applied++;
     if (INTERVIEW_STATUSES.has(status)) interviews++;
     if (status === "offer") offers++;
     if (status === "rejected") rejected++;

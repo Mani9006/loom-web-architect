@@ -21,6 +21,7 @@ import {
   DropdownMenuItem,
 } from "@/components/ui/dropdown-menu";
 import { FileText, Download, MoreVertical, Pencil, Loader2, Sparkles, Search } from "lucide-react";
+import LoadErrorCard from "./LoadErrorCard";
 import { applyLineRewrite, safeFileName, splitBulletPrefix } from "@/lib/my-collection";
 
 interface TailoredResume {
@@ -54,6 +55,7 @@ export default function ResumesTab({
   const [renameValue, setRenameValue] = useState("");
   const focusHandled = useRef(false);
   const [query, setQuery] = useState("");
+  const [loadError, setLoadError] = useState(false);
 
   async function load() {
     setLoading(true);
@@ -63,8 +65,10 @@ export default function ResumesTab({
       .eq("session_id", sessionId)
       .order("updated_at", { ascending: false });
     if (error) {
+      setLoadError(true);
       toast({ title: "Couldn't load resumes", description: error.message, variant: "destructive" });
     } else {
+      setLoadError(false);
       setResumes((data as TailoredResume[]) ?? []);
     }
     setLoading(false);
@@ -130,6 +134,10 @@ export default function ResumesTab({
         ))}
       </div>
     );
+  }
+
+  if (loadError && resumes.length === 0) {
+    return <LoadErrorCard what="your tailored resumes" onRetry={load} />;
   }
 
   if (resumes.length === 0) {

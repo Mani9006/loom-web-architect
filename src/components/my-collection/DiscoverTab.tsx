@@ -31,6 +31,7 @@ import AddJobManuallyDialog from "./AddJobManuallyDialog";
 import {
   buildTailorPrompt,
   cleanTailoredMarkdown,
+  escapeLike,
   jobKey,
   safeExternalUrl,
   sortByFit,
@@ -88,8 +89,15 @@ interface FoundJob {
   location?: string;
   apply_url?: string;
   summary?: string;
+  /** Full posting text when the source provided it (cloud discovery). */
+  description?: string;
   fit_score?: number;
   fit_reason?: string;
+}
+
+/** Best job-description text available for saving / tailoring. */
+function jobDescriptionOf(job: FoundJob): string {
+  return job.description?.trim() || (job.summary ?? "").trim();
 }
 
 interface ClarificationTurn {
@@ -104,9 +112,10 @@ interface Props {
 
 /**
  * AI-driven job discovery. Standalone, does NOT touch the rest of the
- * site's job-search / matches / scanned_jobs infrastructure. The user's
- * Mac mini worker runs Claude with their master resume + target profile,
- * and Claude either asks clarifying questions or returns a list of jobs.
+ * site's job-search / matches / scanned_jobs infrastructure. A connected
+ * local worker runs Claude with the master resume + target profile and
+ * either asks clarifying questions or returns a list of jobs; without one,
+ * the mc-ai-run edge function pulls live ATS listings and scores fit.
  */
 export default function DiscoverTab({ sessionId, session }: Props) {
   const { toast } = useToast();
@@ -401,6 +410,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
             location: j.location ? String(j.location) : undefined,
             apply_url: safeExternalUrl(j.apply_url ? String(j.apply_url) : null) ?? undefined,
             summary: j.summary ? String(j.summary) : undefined,
+            description: j.description ? String(j.description) : undefined,
             fit_score: Number.isFinite(score) ? score : undefined,
             fit_reason: j.fit_reason ? String(j.fit_reason) : undefined,
           };
@@ -466,7 +476,17 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         sessionId,
         prompt,
         model: "sonnet-4-6",
-        input: { feature: "find_jobs", history },
+        // Structured targets + resume let the cloud runner (mc-ai-run) search
+        // real ATS listings when no local worker is online; the local worker
+        // keeps using the full prompt.
+        input: {
+          feature: "find_jobs",
+          history,
+          target_roles: targetRoles,
+          target_locations: targetLocations,
+          remote_only: remoteOnly,
+          resume_md: resumeMd.slice(0, 6000),
+        },
       });
       setActiveJobId(enq.jobId);
       setActiveJobHistory(history);
@@ -507,14 +527,17 @@ export default function DiscoverTab({ sessionId, session }: Props) {
 
   /** Finds a live (not trashed) board card for the same company + title. */
   async function findExistingCard(job: FoundJob): Promise<string | null> {
-    const { data } = await (supabase as any)
+    const { data, error } = await (supabase as any)
       .from("mc_tracked_jobs")
       .select("id,company,job_title")
       .eq("session_id", sessionId)
-      .ilike("company", job.company)
+      .ilike("company", escapeLike(job.company))
       .is("deleted_at", null)
       .order("created_at", { ascending: false })
       .limit(50);
+    // Don't guess "not on the board" when the check itself failed: that is
+    // exactly how duplicates get created.
+    if (error) throw new Error(error.message);
     const key = jobKey(job.company, job.title);
     const match = ((data ?? []) as { id: string; company: string; job_title: string }[]).find(
       (row) => jobKey(row.company, row.job_title) === key,
@@ -528,6 +551,12 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     setSavingKey(key);
     try {
       await saveToBoardInner(job, key);
+    } catch (e) {
+      toast({
+        title: "Couldn't save",
+        description: e instanceof Error ? e.message : "Please try again.",
+        variant: "destructive",
+      });
     } finally {
       setSavingKey(null);
     }
@@ -552,7 +581,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       company: job.company,
       location: job.location ?? null,
       apply_url: safeExternalUrl(job.apply_url),
-      jd_md: job.summary ?? null,
+      jd_md: jobDescriptionOf(job) || null,
       status: "saved",
     });
     if (error) {
@@ -571,7 +600,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
    */
   async function tailorFromDiscover(job: FoundJob) {
     const key = `${job.company}::${job.title}`;
-    if (!job.summary || !job.summary.trim()) {
+    if (!jobDescriptionOf(job)) {
       toast({
         title: "AI didn't return a job description",
         description: "Open the application link, copy the JD, and use Add manually instead.",
@@ -614,7 +643,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
             company: job.company,
             location: job.location ?? null,
             apply_url: safeExternalUrl(job.apply_url),
-            jd_md: job.summary,
+            jd_md: jobDescriptionOf(job),
             status: "saved",
           })
           .select("id")
@@ -623,15 +652,15 @@ export default function DiscoverTab({ sessionId, session }: Props) {
           throw new Error(trackErr?.message || "Couldn't save card before tailoring");
         }
         trackedJobId = tracked.id;
-        setSavedTitles((s) => new Set(s).add(key));
       }
+      setSavedTitles((s) => new Set(s).add(key));
 
       // 2. Build the tailor prompt, same anti-fabrication rules as BoardTab.
       const prompt = buildTailorPrompt({
         company: job.company,
         title: job.title,
         location: job.location,
-        jobDescription: job.summary,
+        jobDescription: jobDescriptionOf(job),
         masterResumeMd: masterMd,
       });
 
@@ -670,7 +699,6 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         .update({ tailored_resume_id: tailored.id })
         .eq("id", trackedJobId);
       if (linkErr) {
-
         console.error("Couldn't link tailored resume to card:", linkErr.message);
       }
 
@@ -729,7 +757,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
           {busy ? (
             <>
               <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />
-              {progress === "queued" ? "Queued on your Mac…" : progress === "running" ? "AI is searching…" : "Working…"}
+              {progress === "queued" ? "Queued…" : progress === "running" ? "AI is searching…" : "Working…"}
             </>
           ) : (
             <>
@@ -861,7 +889,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     size="sm"
                     variant="default"
                     onClick={() => tailorFromDiscover(job)}
-                    disabled={tailoringKey === key}
+                    disabled={tailoringKey !== null}
                     className="h-7 text-[11px]"
                   >
                     {tailoringKey === key ? (

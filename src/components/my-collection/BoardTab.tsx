@@ -16,6 +16,7 @@ import {
 import { Building2, MapPin, ExternalLink, FileText, Calendar, Sparkles, Loader2, Plus, Pencil, Trash2, Search, X } from "lucide-react";
 import { ToastAction } from "@/components/ui/toast";
 import { runOnLocalWorker, resumeRowToMarkdown, isJobCancelled, type JobStatus } from "@/lib/mc-ai-jobs";
+import LoadErrorCard from "./LoadErrorCard";
 import AddJobManuallyDialog from "./AddJobManuallyDialog";
 import EditTrackedJobDialog from "./EditTrackedJobDialog";
 import { Input } from "@/components/ui/input";
@@ -24,6 +25,7 @@ import {
   cleanTailoredMarkdown,
   matchesJobQuery,
   safeExternalUrl,
+  statusUpdates,
   type TrackedStatus,
 } from "@/lib/my-collection";
 
@@ -65,6 +67,7 @@ export default function BoardTab({ sessionId }: { sessionId: string }) {
   const [addOpen, setAddOpen] = useState(false);
   const [editing, setEditing] = useState<TrackedJob | null>(null);
   const [query, setQuery] = useState("");
+  const [loadError, setLoadError] = useState(false);
   const [dragOverCol, setDragOverCol] = useState<TrackedStatus | null>(null);
 
   // Ties the tailor pipeline's waitForJob subscription to this component
@@ -226,8 +229,10 @@ export default function BoardTab({ sessionId }: { sessionId: string }) {
       .is("deleted_at", null)
       .order("updated_at", { ascending: false });
     if (error) {
+      setLoadError(true);
       toast({ title: "Couldn't load board", description: error.message, variant: "destructive" });
     } else {
+      setLoadError(false);
       setJobs((data as TrackedJob[]) ?? []);
     }
     setLoading(false);
@@ -295,8 +300,7 @@ export default function BoardTab({ sessionId }: { sessionId: string }) {
   async function moveTo(jobId: string, status: TrackedStatus) {
     const job = jobs.find((j) => j.id === jobId);
     if (!job || job.status === status) return;
-    const updates: Record<string, unknown> = { status };
-    if (status === "applied" && !job.applied_at) updates.applied_at = new Date().toISOString();
+    const updates = statusUpdates(job, status);
 
     // Optimistic update: reflect the move immediately in the UI.
     const previousStatus = job.status;
@@ -336,6 +340,10 @@ export default function BoardTab({ sessionId }: { sessionId: string }) {
         </div>
       </div>
     );
+  }
+
+  if (loadError && jobs.length === 0) {
+    return <LoadErrorCard what="your board" onRetry={load} />;
   }
 
   if (jobs.length === 0) {
@@ -547,7 +555,7 @@ export default function BoardTab({ sessionId }: { sessionId: string }) {
                     variant="default"
                     size="sm"
                     onClick={() => tailorJob(selected)}
-                    disabled={tailoring?.jobId === selected.id}
+                    disabled={tailoring !== null}
                   >
                     {tailoring?.jobId === selected.id ? (
                       <>

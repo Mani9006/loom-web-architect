@@ -3,6 +3,7 @@ import { Card } from "@/components/ui/card";
 import { BarChart3, Briefcase, FileText, Star } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
+import LoadErrorCard from "./LoadErrorCard";
 import { computeCollectionStats, TRACKED_STATUSES } from "@/lib/my-collection";
 
 const STATUS_LABELS: Record<string, string> = {
@@ -42,6 +43,8 @@ const EMPTY_COUNTS: StatusCounts = {
 
 export default function StatsTab({ sessionId }: { sessionId: string }) {
   const { toast } = useToast();
+  const [loadError, setLoadError] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   const [counts, setCounts] = useState<StatusCounts>(EMPTY_COUNTS);
   const [loading, setLoading] = useState(true);
 
@@ -49,6 +52,7 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
     let cancelled = false;
     (async () => {
       setLoading(true);
+      setLoadError(false);
       try {
         const [jobsResult, resumesResult] = await Promise.all([
           (supabase as any)
@@ -87,6 +91,7 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
         });
       } catch (e) {
         if (cancelled) return;
+        setLoadError(true);
         toast({
           title: "Couldn't load stats",
           description: e instanceof Error ? e.message : String(e),
@@ -99,10 +104,13 @@ export default function StatsTab({ sessionId }: { sessionId: string }) {
     return () => {
       cancelled = true;
     };
-  }, [sessionId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, reloadKey]);
 
   const responseRate =
     counts.applied > 0 ? Math.min(100, Math.round((counts.interview / counts.applied) * 100)) : null;
+
+  if (loadError) return <LoadErrorCard what="your stats" onRetry={() => setReloadKey((k) => k + 1)} />;
 
   return (
     <div className="space-y-4">
