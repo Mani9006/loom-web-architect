@@ -8,6 +8,7 @@ import { useToast } from "@/hooks/use-toast";
 import { supabase } from "@/integrations/supabase/client";
 import { toUserFacingError } from "@/lib/user-facing-error";
 import { Check, CheckCheck, Clipboard, Inbox, MailOpen, RefreshCw, ShieldCheck } from "lucide-react";
+import LoadErrorCard from "./LoadErrorCard";
 import GmailConnectCard from "./GmailConnectCard";
 
 interface InboxMessage {
@@ -39,6 +40,7 @@ export default function ApplicationInboxTab({ sessionId }: { sessionId: string }
   const [messages, setMessages] = useState<InboxMessage[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
 
   const load = useCallback(async () => {
     const { data, error } = await (supabase as any)
@@ -47,7 +49,11 @@ export default function ApplicationInboxTab({ sessionId }: { sessionId: string }
       .eq("session_id", sessionId)
       .order("received_at", { ascending: false })
       .limit(100);
-    if (error) throw error;
+    if (error) {
+      setLoadError(true);
+      throw error;
+    }
+    setLoadError(false);
     setMessages((data as InboxMessage[]) ?? []);
   }, [sessionId]);
 
@@ -68,8 +74,18 @@ export default function ApplicationInboxTab({ sessionId }: { sessionId: string }
   async function refresh() {
     setRefreshing(true);
     try {
-      const { error } = await (supabase as any).functions.invoke("mc-gmail-poll", {});
+      const { data, error } = await (supabase as any).functions.invoke("mc-gmail-poll", {});
       if (error) throw error;
+      // The poll answers 200 even when a mailbox failed, so check the counts.
+      if (Array.isArray(data?.failure_codes) && data.failure_codes.includes("INBOX_RECONNECT_REQUIRED")) {
+        toast({
+          title: "Reconnect Gmail",
+          description: "Your Gmail permission has expired. Connect it again to keep receiving updates.",
+          variant: "destructive",
+        });
+        return;
+      }
+      if (Number(data?.failed || 0) > 0) throw new Error("Inbox check did not complete");
       await load();
       toast({ title: "Inbox is up to date" });
     } catch (error) {
@@ -86,7 +102,10 @@ export default function ApplicationInboxTab({ sessionId }: { sessionId: string }
   async function markRead(id: string, isRead: boolean) {
     setMessages((current) => current.map((message) => message.id === id ? { ...message, is_read: isRead } : message));
     const { error } = await (supabase as any).from("mc_inbound_emails").update({ is_read: isRead }).eq("id", id);
-    if (error) await load().catch(() => undefined);
+    if (error) {
+      toast({ title: "Couldn't update message", description: "Please try again.", variant: "destructive" });
+      await load().catch(() => undefined);
+    }
   }
 
   async function markAllRead() {
@@ -96,12 +115,20 @@ export default function ApplicationInboxTab({ sessionId }: { sessionId: string }
       .update({ is_read: true })
       .eq("session_id", sessionId)
       .eq("is_read", false);
-    if (!error) setMessages((current) => current.map((message) => ({ ...message, is_read: true })));
+    if (error) {
+      toast({ title: "Couldn't mark messages read", description: "Please try again.", variant: "destructive" });
+      return;
+    }
+    setMessages((current) => current.map((message) => ({ ...message, is_read: true })));
   }
 
   async function copyCode(code: string) {
-    await navigator.clipboard.writeText(code);
-    toast({ title: "Verification code copied" });
+    try {
+      await navigator.clipboard.writeText(code);
+      toast({ title: "Verification code copied" });
+    } catch {
+      toast({ title: "Couldn't copy automatically", description: `Your code is ${code}` });
+    }
   }
 
   return (
@@ -142,6 +169,8 @@ export default function ApplicationInboxTab({ sessionId }: { sessionId: string }
 
       {loading ? (
         <div className="space-y-3">{[0, 1, 2].map((item) => <Skeleton key={item} className="h-32 w-full" />)}</div>
+      ) : loadError && messages.length === 0 ? (
+        <LoadErrorCard what="your application messages" onRetry={() => void load().catch(() => undefined)} />
       ) : messages.length === 0 ? (
         <Card className="flex min-h-56 flex-col items-center justify-center p-8 text-center">
           <Inbox className="h-9 w-9 text-muted-foreground/50" />

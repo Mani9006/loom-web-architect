@@ -302,8 +302,41 @@ export interface BlockBuilderOptions {
   bulletIndentPt?: number;
 }
 
+// Characters above Latin-1 that the PDF standard fonts (WinAnsi) can draw.
+const WIN_ANSI_EXTRA = new Set("€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ");
+const PDF_REPLACEMENTS: Record<string, string> = {
+  "→": "->", "⇒": "=>", "←": "<-", "↑": "up ", "↓": "down ", "≥": ">=", "≤": "<=", "≠": "!=", "≈": "~",
+  "−": "-", "‐": "-", "‑": "-", "‒": "-", "―": "-", "●": "•", "▪": "•", "◦": "•", "■": "•", "‣": "•", "∙": "•",
+  "✓": "", "✔": "", "′": "'", "″": '"', "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ı": "i",
+};
+
+/**
+ * Rewrites text so the PDF standard fonts can draw it. pdf-lib throws on any
+ * character outside WinAnsi, so one "→" or non-breaking hyphen in a resume
+ * used to fail the whole export.
+ */
+export function toPdfSafeText(value: string): string {
+  const drawable = (c: string) => {
+    const code = c.codePointAt(0)!;
+    return (code >= 0x20 && code <= 0x7e) || (code >= 0xa0 && code <= 0xff) || WIN_ANSI_EXTRA.has(c);
+  };
+  let out = "";
+  for (const c of value.normalize("NFC")) {
+    if (drawable(c)) out += c;
+    else if (c in PDF_REPLACEMENTS) out += PDF_REPLACEMENTS[c];
+    else if (/\s/.test(c)) out += " ";
+    // Zero-width marks, control characters and emoji carry no resume content.
+    else if (/[\p{C}\p{M}\p{Extended_Pictographic}]/u.test(c)) continue;
+    else out += [...c.normalize("NFKD")].filter(drawable).join("") || "?";
+  }
+  return out;
+}
+
 function cleanLine(raw: string): string {
+  // A markdown rule ("---") is a divider, not content.
+  if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(raw)) return "";
   return raw
+    .replace(/\[([^\]]+)\]\((?:https?:|mailto:)[^)]*\)/g, "$1")
     .replace(/^#{1,6}\s*/, "")
     .replace(/\*\*/g, "")
     .replace(/__/g, "")
@@ -347,7 +380,8 @@ export function blocksFromResumeLines(lines: string[], options: BlockBuilderOpti
       continue;
     }
 
-    if (HEADING_RX.test(line.trim())) {
+    // "## Core Competencies" is a section even when its name is not a known one.
+    if (HEADING_RX.test(line.trim()) || (seenName && /^##\s+\S/.test(raw))) {
       closeEntry();
       seenHeading = true;
       inEntrySection = ENTRY_SECTION_RX.test(line);

@@ -19,15 +19,20 @@ import {
   Plus,
 } from "lucide-react";
 import {
-  runOnLocalWorker,
-  resumeRowToMarkdown,
   waitForJob,
   enqueueJob,
   isJobCancelled,
   type JobStatus,
   type AIJob,
 } from "@/lib/mc-ai-jobs";
+import { loadMasterResumeMd, tailorToJob, useActiveTailor } from "@/lib/mc-tailor";
 import AddJobManuallyDialog from "./AddJobManuallyDialog";
+import {
+  escapeLike,
+  jobKey,
+  safeExternalUrl,
+  sortByFit,
+} from "@/lib/my-collection";
 
 // ── Persistence ─────────────────────────────────────────────────────────────
 // Discover state lives in sessionStorage so switching apps/tabs/refreshing the
@@ -81,8 +86,15 @@ interface FoundJob {
   location?: string;
   apply_url?: string;
   summary?: string;
+  /** Full posting text when the source provided it (cloud discovery). */
+  description?: string;
   fit_score?: number;
   fit_reason?: string;
+}
+
+/** Best job-description text available for saving / tailoring. */
+function jobDescriptionOf(job: FoundJob): string {
+  return job.description?.trim() || (job.summary ?? "").trim();
 }
 
 interface ClarificationTurn {
@@ -97,9 +109,10 @@ interface Props {
 
 /**
  * AI-driven job discovery. Standalone, does NOT touch the rest of the
- * site's job-search / matches / scanned_jobs infrastructure. The user's
- * Mac mini worker runs Claude with their master resume + target profile,
- * and Claude either asks clarifying questions or returns a list of jobs.
+ * site's job-search / matches / scanned_jobs infrastructure. A connected
+ * local worker runs Claude with the master resume + target profile and
+ * either asks clarifying questions or returns a list of jobs; without one,
+ * the mc-ai-run edge function pulls live ATS listings and scores fit.
  */
 export default function DiscoverTab({ sessionId, session }: Props) {
   const { toast } = useToast();
@@ -125,11 +138,13 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   const [activeJobHistory, setActiveJobHistory] = useState<ClarificationTurn[]>(
     initial.current?.activeJobHistory ?? [],
   );
-  const [tailoringKey, setTailoringKey] = useState<string | null>(null);
-  const [tailoringStatus, setTailoringStatus] = useState<JobStatus | null>(null);
+  const activeTailor = useActiveTailor();
+  const tailoringKey = activeTailor?.sessionId === sessionId ? `${activeTailor.company}::${activeTailor.title}` : null;
+  const tailoringStatus = activeTailor?.status ?? null;
   const [addOpen, setAddOpen] = useState(false);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
 
-  // Ties every waitForJob/runOnLocalWorker call below to this component
+  // Ties every waitForJob call below to this component
   // instance's lifetime, so a tab switch that unmounts DiscoverTab (Radix
   // Tabs unmounts inactive content) tears down the realtime subscription
   // and poll interval instead of leaking them until the AI job times out.
@@ -209,28 +224,6 @@ export default function DiscoverTab({ sessionId, session }: Props) {
   const remoteOnly = !!tp.remote_only;
   const compTarget = (tp.comp_target as number | null) ?? null;
   const visa = (tp.visa_status as string) ?? "";
-
-  /**
-   * Loads the candidate's master resume, falling back to most-recent if the
-   * session hasn't pinned one. Returns markdown the prompt can drop in.
-   */
-  async function loadResumeMd(): Promise<string> {
-    if (session.master_resume_id) {
-      const { data } = await (supabase as any)
-        .from("resumes")
-        .select("*")
-        .eq("id", session.master_resume_id)
-        .maybeSingle();
-      if (data) return resumeRowToMarkdown(data);
-    }
-    const { data: latest } = await (supabase as any)
-      .from("resumes")
-      .select("*")
-      .order("updated_at", { ascending: false })
-      .limit(1);
-    const row = (latest ?? [])[0];
-    return row ? resumeRowToMarkdown(row) : "";
-  }
 
   function buildPrompt(resumeMd: string, history: ClarificationTurn[]): string {
     const targetBlock = [
@@ -379,17 +372,33 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     }
 
     if (Array.isArray(parsed.jobs)) {
-      const jobs = (parsed.jobs as Record<string, unknown>[])
-        .map((j) => ({
-          title: String(j.title ?? "").trim(),
-          company: String(j.company ?? "").trim(),
-          location: j.location ? String(j.location) : undefined,
-          apply_url: j.apply_url ? String(j.apply_url) : undefined,
-          summary: j.summary ? String(j.summary) : undefined,
-          fit_score: typeof j.fit_score === "number" ? j.fit_score : undefined,
-          fit_reason: j.fit_reason ? String(j.fit_reason) : undefined,
-        }))
-        .filter((j) => j.title && j.company);
+      // Normalize, drop unsafe links (AI output is scraped from the open web,
+      // so a `javascript:` URL must never reach an href), de-duplicate the
+      // same posting returned by several sources, and show best fits first.
+      const seen = new Set<string>();
+      const normalized: FoundJob[] = (parsed.jobs as unknown[])
+        .filter((j): j is Record<string, unknown> => !!j && typeof j === "object")
+        .map((j) => {
+          const score = typeof j.fit_score === "number" ? j.fit_score : Number(j.fit_score);
+          return {
+            title: String(j.title ?? "").trim(),
+            company: String(j.company ?? "").trim(),
+            location: j.location ? String(j.location) : undefined,
+            apply_url: safeExternalUrl(j.apply_url ? String(j.apply_url) : null) ?? undefined,
+            summary: j.summary ? String(j.summary) : undefined,
+            description: j.description ? String(j.description) : undefined,
+            fit_score: Number.isFinite(score) ? score : undefined,
+            fit_reason: j.fit_reason ? String(j.fit_reason) : undefined,
+          };
+        })
+        .filter((j) => {
+          if (!j.title || !j.company) return false;
+          const k = jobKey(j.company, j.title);
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+      const jobs = sortByFit(normalized);
 
       setFoundJobs(jobs);
       setClarification(null);
@@ -423,7 +432,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     setClarification(null);
 
     try {
-      const resumeMd = await loadResumeMd();
+      const resumeMd = await loadMasterResumeMd(session.master_resume_id);
       if (!resumeMd) {
         toast({
           title: "Create a resume first",
@@ -443,7 +452,17 @@ export default function DiscoverTab({ sessionId, session }: Props) {
         sessionId,
         prompt,
         model: "sonnet-4-6",
-        input: { feature: "find_jobs", history },
+        // Structured targets + resume let the cloud runner (mc-ai-run) search
+        // real ATS listings when no local worker is online; the local worker
+        // keeps using the full prompt.
+        input: {
+          feature: "find_jobs",
+          history,
+          target_roles: targetRoles,
+          target_locations: targetLocations,
+          remote_only: remoteOnly,
+          resume_md: resumeMd.slice(0, 6000),
+        },
       });
       setActiveJobId(enq.jobId);
       setActiveJobHistory(history);
@@ -482,40 +501,81 @@ export default function DiscoverTab({ sessionId, session }: Props) {
     await runSearch(newHistory);
   }
 
+  /** Finds a live (not trashed) board card for the same company + title. */
+  async function findExistingCard(job: FoundJob): Promise<string | null> {
+    const { data, error } = await (supabase as any)
+      .from("mc_tracked_jobs")
+      .select("id,company,job_title")
+      .eq("session_id", sessionId)
+      .ilike("company", escapeLike(job.company))
+      .is("deleted_at", null)
+      .order("created_at", { ascending: false })
+      .limit(50);
+    // Don't guess "not on the board" when the check itself failed: that is
+    // exactly how duplicates get created.
+    if (error) throw new Error(error.message);
+    const key = jobKey(job.company, job.title);
+    const match = ((data ?? []) as { id: string; company: string; job_title: string }[]).find(
+      (row) => jobKey(row.company, row.job_title) === key,
+    );
+    return match?.id ?? null;
+  }
+
   async function saveToBoard(job: FoundJob) {
+    const key = `${job.company}::${job.title}`;
+    if (savingKey) return;
+    setSavingKey(key);
+    try {
+      await saveToBoardInner(job, key);
+    } catch (e) {
+      toast({
+        title: "Couldn't save",
+        description: e instanceof Error ? e.message : "Please try again.",
+        variant: "destructive",
+      });
+    } finally {
+      setSavingKey(null);
+    }
+  }
+
+  /** Adds the posting to the board as a Saved card and returns its id. */
+  async function insertCard(job: FoundJob): Promise<string> {
     const { data: userData } = await supabase.auth.getUser();
-    if (!userData?.user) {
-      toast({ title: "Not signed in", variant: "destructive" });
+    if (!userData?.user) throw new Error("You're signed out. Sign in and try again.");
+    const { data, error } = await (supabase as any)
+      .from("mc_tracked_jobs")
+      .insert({
+        user_id: userData.user.id,
+        session_id: sessionId,
+        scanned_job_id: null,
+        job_title: job.title,
+        company: job.company,
+        location: job.location ?? null,
+        apply_url: safeExternalUrl(job.apply_url),
+        jd_md: jobDescriptionOf(job) || null,
+        status: "saved",
+      })
+      .select("id")
+      .single();
+    if (error || !data) throw new Error(error?.message || "Couldn't save this job to the board");
+    return data.id;
+  }
+
+  async function saveToBoardInner(job: FoundJob, key: string) {
+    if (await findExistingCard(job)) {
+      setSavedTitles((s) => new Set(s).add(key));
+      toast({ title: "Already on your board", description: `${job.company} · ${job.title}` });
       return;
     }
-    const { error } = await (supabase as any).from("mc_tracked_jobs").insert({
-      user_id: userData.user.id,
-      session_id: sessionId,
-      scanned_job_id: null,
-      job_title: job.title,
-      company: job.company,
-      location: job.location ?? null,
-      apply_url: job.apply_url ?? null,
-      jd_md: job.summary ?? null,
-      status: "saved",
-    });
-    if (error) {
-      toast({ title: "Couldn't save", description: error.message, variant: "destructive" });
-      return;
-    }
-    setSavedTitles((s) => new Set(s).add(`${job.company}::${job.title}`));
+    await insertCard(job);
+    setSavedTitles((s) => new Set(s).add(key));
     toast({ title: "Saved to board", description: `${job.company} · ${job.title}` });
   }
 
-  /**
-   * One-click "Tailor with AI" straight from a Discover result.
-   * Saves the card to the Board (so the tailored resume can be linked to it)
-   * and then runs the same tailor pipeline BoardTab uses, but pulling the
-   * master resume directly from session settings.
-   */
-  async function tailorFromDiscover(job: FoundJob) {
-    const key = `${job.company}::${job.title}`;
-    if (!job.summary || !job.summary.trim()) {
+  /** One-click tailoring: saves the job to the Board, then tailors for that card. */
+  function tailorFromDiscover(job: FoundJob) {
+    const jobDescription = jobDescriptionOf(job);
+    if (!jobDescription) {
       toast({
         title: "AI didn't return a job description",
         description: "Open the application link, copy the JD, and use Add manually instead.",
@@ -523,140 +583,21 @@ export default function DiscoverTab({ sessionId, session }: Props) {
       });
       return;
     }
-
-    const masterMd = await loadResumeMd();
-    if (!masterMd) {
-      toast({
-        title: "Create a resume first",
-        description: "The AI tailor needs a base resume. Open Resume Builder, save one, then try again.",
-        variant: "destructive",
-      });
-      return;
-    }
-
-    setTailoringKey(key);
-    setTailoringStatus("queued");
-
-    try {
-      // 1. Save the discovered job to mc_tracked_jobs so we can link the tailored resume.
-      const { data: userData } = await supabase.auth.getUser();
-      if (!userData?.user) {
-        toast({ title: "Not signed in", variant: "destructive" });
-        return;
-      }
-      let trackedJobId: string | null = null;
-      if (savedTitles.has(key)) {
-        // Already saved, find the existing row.
-        const { data: existing } = await (supabase as any)
-          .from("mc_tracked_jobs")
-          .select("id")
-          .eq("session_id", sessionId)
-          .eq("company", job.company)
-          .eq("job_title", job.title)
-          .is("deleted_at", null)
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
-        trackedJobId = existing?.id ?? null;
-      }
-      if (!trackedJobId) {
-        const { data: tracked, error: trackErr } = await (supabase as any)
-          .from("mc_tracked_jobs")
-          .insert({
-            user_id: userData.user.id,
-            session_id: sessionId,
-            scanned_job_id: null,
-            job_title: job.title,
-            company: job.company,
-            location: job.location ?? null,
-            apply_url: job.apply_url ?? null,
-            jd_md: job.summary,
-            status: "saved",
-          })
-          .select("id")
-          .single();
-        if (trackErr || !tracked) {
-          throw new Error(trackErr?.message || "Couldn't save card before tailoring");
-        }
-        trackedJobId = tracked.id;
-        setSavedTitles((s) => new Set(s).add(key));
-      }
-
-      // 2. Build the tailor prompt, same anti-fabrication rules as BoardTab.
-      const prompt = [
-        "You are an expert resume tailor. Rewrite the candidate's resume below to maximize fit for the target job, ATS-aligned.",
-        "STRICT RULES:",
-        "- Do NOT invent any companies, employers, dates, metrics, certifications, or skills the candidate doesn't have.",
-        "- Keep all original employment dates and titles unchanged.",
-        "- Pull keywords from the JD into the resume's bullet points only where the candidate's experience genuinely supports them.",
-        "- Output ONLY the tailored resume in markdown. No commentary before or after.",
-        "",
-        "──────── TARGET JOB ────────",
-        `Company: ${job.company}`,
-        `Title: ${job.title}`,
-        job.location ? `Location: ${job.location}` : "",
-        "",
-        "Job description:",
-        job.summary,
-        "",
-        "──────── CANDIDATE'S MASTER RESUME ────────",
-        masterMd,
-        "",
-        "Tailored resume in markdown:",
-      ]
-        .filter(Boolean)
-        .join("\n");
-
-      const { result } = await runOnLocalWorker({
-        kind: "tailor",
-        sessionId,
-        prompt,
-        model: "sonnet-4-6",
-        input: { tracked_job_id: trackedJobId, company: job.company, job_title: job.title },
-        timeoutMs: 6 * 60 * 1000,
-        onProgress: (s) => setTailoringStatus(s),
-        signal: abortRef.current?.signal,
-      });
-
-      // 3. Save tailored resume + link it to the tracked job.
-      const { data: tailored, error: insertErr } = await (supabase as any)
-        .from("mc_tailored_resumes")
-        .insert({
-          user_id: userData.user.id,
-          session_id: sessionId,
-          source_job_id: null,
-          name: `${job.company}, ${job.title}`,
-          cv_md: result,
-        })
-        .select("id")
-        .single();
-      if (insertErr || !tailored) {
-        throw new Error(insertErr?.message || "Couldn't save tailored resume");
-      }
-
-      const { error: linkErr } = await (supabase as any)
-        .from("mc_tracked_jobs")
-        .update({ tailored_resume_id: tailored.id })
-        .eq("id", trackedJobId);
-      if (linkErr) {
-
-        console.error("Couldn't link tailored resume to card:", linkErr.message);
-      }
-
-      toast({
-        title: "Tailored resume ready",
-        description: `${job.company} · ${job.title}, see the Resumes tab.`,
-      });
-    } catch (e) {
-      // The user switched away mid-tailor (runOnLocalWorker was aborted on
-      // unmount), not a real failure, so stay silent rather than toast.
-      if (isJobCancelled(e)) return;
-      const msg = e instanceof Error ? e.message : String(e);
-      toast({ title: "Tailor failed", description: msg, variant: "destructive" });
-    } finally {
-      setTailoringKey(null);
-      setTailoringStatus(null);
-    }
+    void tailorToJob({
+      sessionId,
+      company: job.company,
+      title: job.title,
+      location: job.location,
+      jobDescription,
+      masterResumeId: session.master_resume_id,
+      getTrackedJobId: async () => {
+        // Reuse the card if this posting is already on the board (saved here,
+        // added manually, or saved in an earlier search) instead of duplicating it.
+        const id = (await findExistingCard(job)) ?? (await insertCard(job));
+        setSavedTitles((s) => new Set(s).add(`${job.company}::${job.title}`));
+        return id;
+      },
+    });
   }
 
   function reset() {
@@ -698,7 +639,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
           {busy ? (
             <>
               <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />
-              {progress === "queued" ? "Queued on your Mac…" : progress === "running" ? "AI is searching…" : "Working…"}
+              {progress === "queued" ? "Queued…" : progress === "running" ? "AI is searching…" : "Working…"}
             </>
           ) : (
             <>
@@ -830,7 +771,7 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     size="sm"
                     variant="default"
                     onClick={() => tailorFromDiscover(job)}
-                    disabled={tailoringKey === key}
+                    disabled={activeTailor !== null}
                     className="h-7 text-[11px]"
                   >
                     {tailoringKey === key ? (
@@ -851,15 +792,15 @@ export default function DiscoverTab({ sessionId, session }: Props) {
                     size="sm"
                     variant={isSaved ? "outline" : "ghost"}
                     onClick={() => saveToBoard(job)}
-                    disabled={isSaved || tailoringKey === key}
+                    disabled={isSaved || tailoringKey === key || savingKey === key}
                     className="h-7 text-[11px]"
                   >
                     {isSaved ? <BookmarkCheck className="w-3 h-3 mr-1" /> : <Bookmark className="w-3 h-3 mr-1" />}
                     {isSaved ? "Saved" : "Save only"}
                   </Button>
-                  {job.apply_url && (
+                  {safeExternalUrl(job.apply_url) && (
                     <Button asChild size="sm" variant="outline" className="h-7 text-[11px]">
-                      <a href={job.apply_url} target="_blank" rel="noopener noreferrer">
+                      <a href={safeExternalUrl(job.apply_url)!} target="_blank" rel="noopener noreferrer">
                         <ExternalLink className="w-3 h-3 mr-1" /> Open
                       </a>
                     </Button>
