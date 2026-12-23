@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { Card } from "@/components/ui/card";
@@ -15,14 +15,12 @@ import {
 } from "@/components/ui/sheet";
 import { Building2, MapPin, ExternalLink, FileText, Calendar, Sparkles, Loader2, Plus, Pencil, Trash2, Search, X } from "lucide-react";
 import { ToastAction } from "@/components/ui/toast";
-import { runOnLocalWorker, resumeRowToMarkdown, isJobCancelled, type JobStatus } from "@/lib/mc-ai-jobs";
+import { onTailorDone, tailorToJob, useActiveTailor } from "@/lib/mc-tailor";
 import LoadErrorCard from "./LoadErrorCard";
 import AddJobManuallyDialog from "./AddJobManuallyDialog";
 import EditTrackedJobDialog from "./EditTrackedJobDialog";
 import { Input } from "@/components/ui/input";
 import {
-  buildTailorPrompt,
-  cleanTailoredMarkdown,
   matchesJobQuery,
   safeExternalUrl,
   statusUpdates,
@@ -57,32 +55,39 @@ interface TrackedJob {
   updated_at: string;
 }
 
-export default function BoardTab({ sessionId }: { sessionId: string }) {
+export default function BoardTab({
+  sessionId,
+  masterResumeId,
+}: {
+  sessionId: string;
+  masterResumeId: string | null;
+}) {
   const { toast } = useToast();
   const [jobs, setJobs] = useState<TrackedJob[]>([]);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<TrackedJob | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
-  const [tailoring, setTailoring] = useState<{ jobId: string; status: JobStatus } | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [editing, setEditing] = useState<TrackedJob | null>(null);
   const [query, setQuery] = useState("");
   const [loadError, setLoadError] = useState(false);
   const [dragOverCol, setDragOverCol] = useState<TrackedStatus | null>(null);
 
-  // Ties the tailor pipeline's waitForJob subscription to this component
-  // instance's lifetime, so switching away from the Board tab mid-tailor
-  // (Radix Tabs unmounts inactive content) tears down the realtime
-  // subscription and poll interval instead of leaking them.
-  const abortRef = useRef<AbortController | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    abortRef.current = controller;
-    return () => controller.abort();
-  }, []);
+  const activeTailor = useActiveTailor();
 
-  async function tailorJob(job: TrackedJob) {
-    if (!job.jd_md || !job.jd_md.trim()) {
+  // A tailor run outlives this tab, so pick up its result whenever it lands.
+  useEffect(
+    () =>
+      onTailorDone(({ trackedJobId, resumeId }) => {
+        setJobs((arr) => arr.map((j) => (j.id === trackedJobId ? { ...j, tailored_resume_id: resumeId } : j)));
+        setSelected((cur) => (cur && cur.id === trackedJobId ? { ...cur, tailored_resume_id: resumeId } : cur));
+      }),
+    [],
+  );
+
+  function tailorJob(job: TrackedJob) {
+    const jobDescription = job.jd_md?.trim();
+    if (!jobDescription) {
       toast({
         title: "No job description saved",
         description: "Add the JD to this card first, then try again.",
@@ -90,132 +95,15 @@ export default function BoardTab({ sessionId }: { sessionId: string }) {
       });
       return;
     }
-    const { data: userData } = await supabase.auth.getUser();
-    if (!userData?.user) {
-      toast({ title: "Not signed in", variant: "destructive" });
-      return;
-    }
-    // Pull a base resume to feed into the tailor prompt. Three-tier lookup:
-    //   1. session's master_resume_id (if explicitly set)
-    //   2. the user's most recently updated resume (fallback so users don't
-    //      have to pre-configure anything)
-    //   3. nothing, tell them to create one in Resume Builder
-    const { data: sessRow } = await (supabase as any)
-      .from("mc_sessions")
-      .select("master_resume_id")
-      .eq("id", sessionId)
-      .maybeSingle();
-
-    let masterMd = "";
-
-    // Tier 1: session's pinned master resume.
-    // The Resume Builder stores resumes as separate JSON columns (personal_info,
-    // summary, experience, education, ...), not a single content field, so we
-    // SELECT * and stitch them with resumeRowToMarkdown.
-    if (sessRow?.master_resume_id) {
-      const { data: res } = await (supabase as any)
-        .from("resumes")
-        .select("*")
-        .eq("id", sessRow.master_resume_id)
-        .maybeSingle();
-      if (res) masterMd = resumeRowToMarkdown(res);
-    }
-
-    // Tier 2: latest resume from the user's account.
-    if (!masterMd) {
-      const { data: latest } = await (supabase as any)
-        .from("resumes")
-        .select("*")
-        .order("updated_at", { ascending: false })
-        .limit(1);
-      const row = (latest ?? [])[0];
-      if (row) {
-        masterMd = resumeRowToMarkdown(row);
-        if (masterMd) {
-          toast({
-            title: "Using your most recent resume",
-            description:
-              "Set a specific master resume in Settings to control which one the AI uses.",
-          });
-        }
-      }
-    }
-
-    // Tier 3: no resume at all.
-    if (!masterMd) {
-      toast({
-        title: "Create a resume first",
-        description:
-          "Job tailoring needs a source resume. Open Resume in the left nav, create one, then come back and click Tailor to job again.",
-        variant: "destructive",
-      });
-      return;
-    }
-
-    const prompt = buildTailorPrompt({
+    void tailorToJob({
+      sessionId,
       company: job.company,
       title: job.job_title,
       location: job.location,
-      jobDescription: job.jd_md,
-      masterResumeMd: masterMd,
+      jobDescription,
+      masterResumeId,
+      getTrackedJobId: async () => job.id,
     });
-
-    setTailoring({ jobId: job.id, status: "queued" });
-    try {
-      const { result, jobId: aiJobId } = await runOnLocalWorker({
-        kind: "tailor",
-        sessionId,
-        prompt,
-        model: "sonnet-4-6",
-        input: { tracked_job_id: job.id, company: job.company, job_title: job.job_title },
-        timeoutMs: 6 * 60 * 1000,
-        onProgress: (s) => setTailoring({ jobId: job.id, status: s }),
-        signal: abortRef.current?.signal,
-      });
-      void aiJobId;
-      const tailoredMd = cleanTailoredMarkdown(result);
-      if (!tailoredMd) throw new Error("The AI returned an empty resume. Try again.");
-
-      // Re-check auth rather than reusing the check above, tailoring can
-      // take up to 6 minutes, long enough for the session to expire.
-      const { data: freshUserData } = await supabase.auth.getUser();
-      if (!freshUserData?.user) {
-        toast({ title: "Not signed in", description: "Sign in again to save the tailored resume.", variant: "destructive" });
-        return;
-      }
-      const { data: tailoredRow, error: insertErr } = await (supabase as any)
-        .from("mc_tailored_resumes")
-        .insert({
-          user_id: freshUserData.user.id,
-          session_id: sessionId,
-          source_job_id: null,
-          name: `${job.company} — ${job.job_title}`,
-          cv_md: tailoredMd,
-        })
-        .select("id")
-        .single();
-      if (insertErr || !tailoredRow) {
-        throw new Error(insertErr?.message || "Couldn't save tailored resume");
-      }
-      const { error: linkErr } = await (supabase as any)
-        .from("mc_tracked_jobs")
-        .update({ tailored_resume_id: tailoredRow.id })
-        .eq("id", job.id);
-      if (linkErr) console.error("[BoardTab] couldn't link tailored resume to card:", linkErr.message);
-      setJobs((arr) =>
-        arr.map((j) => (j.id === job.id ? { ...j, tailored_resume_id: tailoredRow.id } : j))
-      );
-      setSelected((cur) => (cur && cur.id === job.id ? { ...cur, tailored_resume_id: tailoredRow.id } : cur));
-      toast({ title: "Tailored resume ready", description: "Open it in the Resumes tab." });
-    } catch (e) {
-      // The user switched away mid-tailor (runOnLocalWorker was aborted on
-      // unmount), not a real failure, so stay silent rather than toast.
-      if (isJobCancelled(e)) return;
-      const msg = (e as Error).message || String(e);
-      toast({ title: "Tailoring failed", description: msg, variant: "destructive" });
-    } finally {
-      setTailoring(null);
-    }
   }
 
   async function load() {
@@ -555,14 +443,14 @@ export default function BoardTab({ sessionId }: { sessionId: string }) {
                     variant="default"
                     size="sm"
                     onClick={() => tailorJob(selected)}
-                    disabled={tailoring !== null}
+                    disabled={activeTailor !== null}
                   >
-                    {tailoring?.jobId === selected.id ? (
+                    {activeTailor?.trackedJobId === selected.id ? (
                       <>
                         <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />
-                        {tailoring.status === "queued" && "Queued…"}
-                        {tailoring.status === "running" && "Tailoring…"}
-                        {tailoring.status === "done" && "Saving…"}
+                        {activeTailor.status === "queued" && "Queued…"}
+                        {activeTailor.status === "running" && "Tailoring…"}
+                        {activeTailor.status === "done" && "Saving…"}
                       </>
                     ) : (
                       <>

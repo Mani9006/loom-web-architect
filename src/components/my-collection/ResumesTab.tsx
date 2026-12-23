@@ -21,6 +21,7 @@ import {
   DropdownMenuItem,
 } from "@/components/ui/dropdown-menu";
 import { FileText, Download, MoreVertical, Pencil, Loader2, Sparkles, Search } from "lucide-react";
+import { onTailorDone, useActiveTailor } from "@/lib/mc-tailor";
 import LoadErrorCard from "./LoadErrorCard";
 import { applyLineRewrite, safeFileName, splitBulletPrefix } from "@/lib/my-collection";
 
@@ -53,12 +54,14 @@ export default function ResumesTab({
   const [editing, setEditing] = useState<TailoredResume | null>(null);
   const [renaming, setRenaming] = useState<TailoredResume | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  const activeTailor = useActiveTailor();
   const focusHandled = useRef(false);
   const [query, setQuery] = useState("");
   const [loadError, setLoadError] = useState(false);
 
   async function load() {
-    setLoading(true);
+    // `loading` starts true and is never set again: a refresh must not swap in
+    // skeletons, which would unmount an open editor and its unsaved changes.
     const { data, error } = await (supabase as any)
       .from("mc_tailored_resumes")
       .select("*")
@@ -78,6 +81,13 @@ export default function ResumesTab({
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
+
+  // Show a resume that finishes tailoring while this tab is open.
+  useEffect(
+    () => onTailorDone((result) => { if (result.sessionId === sessionId) void load(); }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sessionId],
+  );
 
   // Open the deep-linked resume's editor once, as soon as it's in the loaded list.
   useEffect(() => {
@@ -126,6 +136,15 @@ export default function ResumesTab({
     setRenameValue("");
   }
 
+  const tailoringNote = activeTailor?.sessionId === sessionId && (
+    <Card className="mb-3 p-3 flex items-center gap-2 text-sm" role="status">
+      <Loader2 className="w-4 h-4 animate-spin text-primary shrink-0" />
+      <span className="min-w-0 truncate">
+        Tailoring for {activeTailor.company} · {activeTailor.title}. It will appear here when it's ready.
+      </span>
+    </Card>
+  );
+
   if (loading) {
     return (
       <div className="space-y-2">
@@ -141,6 +160,7 @@ export default function ResumesTab({
   }
 
   if (resumes.length === 0) {
+    if (tailoringNote) return tailoringNote;
     return (
       <Card className="p-8 text-center border-dashed">
         <FileText className="w-10 h-10 mx-auto text-muted-foreground/50 mb-3" />
@@ -157,6 +177,7 @@ export default function ResumesTab({
 
   return (
     <>
+      {tailoringNote}
       {resumes.length > 5 && (
         <div className="relative mb-3 w-full sm:w-72">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -311,7 +332,8 @@ async function downloadAsDocx(r: TailoredResume, toast: ReturnType<typeof useToa
 
     const children = r.cv_md.split(/\r?\n/).map((raw) => {
       const line = raw.trimEnd();
-      if (!line.trim()) return new Paragraph({ text: "" });
+      // Blank lines and markdown rules ("---") are spacing, not content.
+      if (!line.trim() || /^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)) return new Paragraph({ text: "" });
       if (line.startsWith("# ")) {
         return new Paragraph({ heading: HeadingLevel.TITLE, children: markdownRuns(line.slice(2), TextRun) });
       }

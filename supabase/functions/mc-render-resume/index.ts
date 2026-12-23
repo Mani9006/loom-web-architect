@@ -7,6 +7,7 @@ import {
   blocksFromResumeLines,
   type LayoutBlock,
   paginateWithAutoFit,
+  toPdfSafeText,
 } from "../_shared/resume-pdf-layout.ts";
 
 const CORS = {
@@ -180,7 +181,7 @@ async function handler(req: Request): Promise<Response> {
     }
     if (!row) throw new HttpError(404, "resume not found");
 
-    const bytes = await renderPdf(resumeLines(row));
+    const bytes = await renderPdf(resumeLines(row).map(toPdfSafeText));
     const path = `${user.id}/generated/${resumeId}-${Date.now()}.pdf`;
     const { error: uploadError } = await svc.storage.from("documents").upload(path, bytes, { contentType: "application/pdf", upsert: true });
     if (uploadError) throw new HttpError(500, "resume artifact could not be stored");

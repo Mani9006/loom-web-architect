@@ -107,9 +107,13 @@ export default function NewSessionWizard({ open, onClose, onCreated, atCap = fal
   useEffect(() => {
     if (!open) return;
     (async () => {
+      // Filter by owner: admin accounts can read every user's resumes.
+      const { data: userData } = await supabase.auth.getUser();
+      if (!userData?.user) return;
       const { data } = await supabase
         .from("resumes")
         .select("id,title,updated_at")
+        .eq("user_id", userData.user.id)
         .order("updated_at", { ascending: false })
         .limit(20);
       setResumes(data ?? []);

@@ -29,7 +29,8 @@ import {
 } from "../_shared/guards.ts";
 import {
   type CandidateJob, type FitScore,
-  dedupeCandidates, filterByLocations, maxTokensFor, mergeFitScores, parseFindJobsInput, tierFor, usageKindFor,
+  dedupeCandidates, filterByLocations, isTruncated, JobUserError, maxTokensFor, mergeFitScores, parseFindJobsInput,
+  publicJobError, tierFor, usageKindFor,
 } from "../_shared/mc-ai-run-core.ts";
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 
@@ -61,7 +62,7 @@ async function runFindJobs(
       searchDirectJobSources({
         query: role,
         remoteFilter: target.remote_only ? "remote-only" : undefined,
-        limit: 30,
+        limit: 40,
       }).catch(() => [] as CandidateJob[])
     ),
   );
@@ -112,9 +113,14 @@ async function runPrompt(
   userId: string,
   job: QueuedJob,
 ): Promise<{ result: string; result_json: unknown }> {
+  // The resume sits at the end of a tailor prompt. Cutting a long prompt would
+  // drop it silently and leave the model to make one up, so refuse instead.
+  if (job.prompt.length > MAX_PROMPT_CHARS) {
+    throw new JobUserError("This job description is too long for the AI. Shorten it and try again.");
+  }
   const r = await chatFree<string>(
     tierFor(job.kind, job.model),
-    [{ role: "user", content: job.prompt.slice(0, MAX_PROMPT_CHARS) }],
+    [{ role: "user", content: job.prompt }],
     {
       maxTokens: maxTokensFor(job.kind),
       temperature: 0.3,
@@ -122,7 +128,10 @@ async function runPrompt(
     },
   );
   const text = String(r.text ?? "").trim();
-  if (!text) throw new Error("The AI returned an empty response. Please try again.");
+  if (!text) throw new JobUserError("The AI returned an empty response. Please try again.");
+  if (isTruncated(r.stop_reason)) {
+    throw new JobUserError("The AI's answer was cut off before it finished, so it wasn't saved. Please try again.");
+  }
   return { result: text, result_json: null };
 }
 
@@ -175,7 +184,8 @@ serve((req) => {
       if (doneErr) throw new Error(`Couldn't save the AI result: ${doneErr.message}`);
       return jsonResponse({ claimed: true, status: "done" });
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
+      console.error("[mc-ai-run] job failed:", job.id, e instanceof Error ? e.message : e);
+      const message = publicJobError(e);
       await svc
         .from("mc_ai_jobs")
         .update({ status: "failed", error: message.slice(0, 500), finished_at: new Date().toISOString() })

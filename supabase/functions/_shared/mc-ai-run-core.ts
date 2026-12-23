@@ -28,7 +28,7 @@ export function tierFor(kind: string, model: string | null | undefined): "lite" 
 }
 
 export function maxTokensFor(kind: string): number {
-  if (kind === "tailor") return 4000;
+  if (kind === "tailor") return 6000;
   if (kind === "company_research") return 1500;
   return 2000;
 }
@@ -85,9 +85,78 @@ export interface FitScore {
   summary?: string;
 }
 
+const US_STATES: Record<string, string> = {
+  alabama: "al", alaska: "ak", arizona: "az", arkansas: "ar", california: "ca", colorado: "co",
+  connecticut: "ct", delaware: "de", florida: "fl", georgia: "ga", hawaii: "hi", idaho: "id",
+  illinois: "il", indiana: "in", iowa: "ia", kansas: "ks", kentucky: "ky", louisiana: "la",
+  maine: "me", maryland: "md", massachusetts: "ma", michigan: "mi", minnesota: "mn",
+  mississippi: "ms", missouri: "mo", montana: "mt", nebraska: "ne", nevada: "nv",
+  "new hampshire": "nh", "new jersey": "nj", "new mexico": "nm", "north carolina": "nc",
+  "north dakota": "nd", ohio: "oh", oklahoma: "ok", oregon: "or", pennsylvania: "pa",
+  "rhode island": "ri", "south carolina": "sc", "south dakota": "sd", tennessee: "tn",
+  texas: "tx", utah: "ut", vermont: "vt", virginia: "va", "west virginia": "wv",
+  wisconsin: "wi", wyoming: "wy",
+  // "new york" and "washington" are omitted: each is also a city name.
+};
+const STATE_CODES = new Set([...Object.values(US_STATES), "ny", "wa", "dc"]);
+// Longest first so "west virginia" is not read as "virginia".
+const STATE_NAME_RX = new RegExp(
+  `\\b(${Object.keys(US_STATES).sort((a, b) => b.length - a.length).join("|")})\\b`,
+  "g",
+);
+const ANYWHERE_RX = /^(?:us|usa|u\.s\.a?\.?|(?:the )?united states(?: of america)?|anywhere|any|nationwide)$/;
+
+/** Lowercase words with common city nicknames spelled out. */
+function placeWords(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/\b(?:nyc|new york city)\b/g, "new york")
+    .replace(/\bsf\b/g, "san francisco");
+}
+
+/** State codes a listing names. Two-letter codes must be uppercase, so the
+ *  words "in", "or" and "me" are not read as Indiana, Oregon and Maine. */
+function statesIn(location: string): Set<string> {
+  const found = new Set<string>();
+  for (const code of location.match(/\b[A-Z]{2}\b/g) ?? []) {
+    if (STATE_CODES.has(code.toLowerCase())) found.add(code.toLowerCase());
+  }
+  for (const name of placeWords(location).match(STATE_NAME_RX) ?? []) found.add(US_STATES[name]);
+  return found;
+}
+
+/** True when a listing's location satisfies one target such as "Austin",
+ *  "Charlotte NC", "NC", "North Carolina" or "United States". */
+export function matchesTargetLocation(location: string, target: string): boolean {
+  const raw = target.trim().toLowerCase();
+  if (ANYWHERE_RX.test(raw)) return true;
+  let words = placeWords(target).replace(/ (?:usa?|united states)$/, "");
+  if (!words) return false;
+  words = words.replace(STATE_NAME_RX, (name) => US_STATES[name]);
+
+  const parts = words.split(" ");
+  const last = parts[parts.length - 1];
+  const state = STATE_CODES.has(last) ? last : null;
+  const city = (state ? parts.slice(0, -1) : parts).join(" ");
+  const haystack = ` ${placeWords(location)} `;
+  const listed = statesIn(location);
+
+  if (!city) {
+    if (state === "ny" && haystack.includes(" new york ")) return true;
+    return state !== null && listed.has(state);
+  }
+  if (!haystack.includes(` ${city} `)) return false;
+  // "Portland OR" must not match "Portland, ME", but does match a bare "Portland".
+  return state === null || listed.size === 0 || listed.has(state);
+}
+
 /**
  * Keep listings matching any target location. Remote listings always pass
- * (they are workable from anywhere); with no targets everything passes.
+ * (they are workable from anywhere); with no targets everything passes. A
+ * "Remote" target adds nothing beyond that, so it never lets on-site
+ * listings elsewhere through.
  */
 export function filterByLocations<T extends { location: string }>(
   jobs: T[],
@@ -95,12 +164,34 @@ export function filterByLocations<T extends { location: string }>(
   remoteOnly: boolean,
 ): T[] {
   if (remoteOnly || locations.length === 0) return jobs;
-  const wanted = locations.map((l) => l.toLowerCase());
+  const places = locations.filter((l) => !/^\W*remote\b/i.test(l));
   return jobs.filter((j) => {
-    const loc = (j.location || "").toLowerCase();
-    if (!loc || /\bremote\b/.test(loc)) return true;
-    return wanted.some((w) => loc.includes(w) || /\bremote\b/.test(w));
+    const loc = j.location || "";
+    if (!loc.trim() || /\bremote\b/i.test(loc)) return true;
+    return places.some((target) => matchesTargetLocation(loc, target));
   });
+}
+
+/** An error whose message is written for the user and safe to show as is. */
+export class JobUserError extends Error {}
+
+/** True when the model stopped because it ran out of output tokens. */
+export function isTruncated(stopReason: string | null | undefined): boolean {
+  return /^(?:length|max_tokens|max_output_tokens)$/i.test(stopReason ?? "");
+}
+
+/** Message stored on a failed job. Raw provider errors can contain key
+ *  fragments, account details or HTML, so they are never shown to users. */
+export function publicJobError(e: unknown): string {
+  if (e instanceof JobUserError) return e.message;
+  // guards.ts HttpError messages (daily caps, account state) are user-facing.
+  const status = (e as { status?: unknown } | null)?.status;
+  const provider = (e as { provider?: unknown } | null)?.provider;
+  const message = e instanceof Error ? e.message : String(e);
+  if (typeof status === "number" && provider === undefined && status < 500) return message;
+  if (/\b429\b|rate.?limit|overloaded/i.test(message)) return "The AI is busy right now. Please try again in a minute.";
+  if (/timed? ?out|timeout|abort/i.test(message)) return "The AI took too long to respond. Please try again.";
+  return "The AI couldn't finish this request. Please try again.";
 }
 
 /** Dedupe listings by apply URL, then by title+company. */

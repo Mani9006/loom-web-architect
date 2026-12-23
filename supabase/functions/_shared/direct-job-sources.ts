@@ -54,22 +54,43 @@ const LEVER_BOARDS = [
   { board: "dnb", company: "Dun & Bradstreet" },
 ] as const;
 
-const NON_US = /\b(?:europe|india|canada|united kingdom|uk|germany|france|australia|singapore|japan|china|brazil|mexico|ireland|netherlands|poland|spain|italy|sweden|israel|dubai|bangalore|hyderabad|mumbai|delhi|pune|chennai|toronto|vancouver|london|berlin|paris|sydney|melbourne|tokyo)\b/i;
-const US_SIGNAL = /\b(?:united states|u\.s\.|usa|remote|north america|al|ak|az|ar|ca|co|ct|de|fl|ga|hi|id|il|in|ia|ks|ky|la|me|md|ma|mi|mn|ms|mo|mt|ne|nv|nh|nj|nm|ny|nc|nd|oh|ok|or|pa|ri|sc|sd|tn|tx|ut|vt|va|wa|wv|wi|wy|dc)\b/i;
+// "New Mexico" is a US state, hence the lookbehind.
+const NON_US = /\b(?:europe|india|canada|united kingdom|uk|germany|france|australia|singapore|japan|china|brazil|(?<!new )mexico|ireland|netherlands|poland|spain|italy|sweden|israel|dubai|bangalore|hyderabad|mumbai|delhi|pune|chennai|toronto|vancouver|london|berlin|paris|sydney|melbourne|tokyo)\b/i;
+const US_NAMED = /\b(?:united states|usa|us|north america)\b|\bu\.s\./i;
+// Uppercase only, so words like "in" and "or" are not read as states. CA, DE
+// and IN are left out because they also stand for Canada, Germany and India.
+const US_STATE_CODE = /\b(?:AL|AK|AZ|AR|CO|CT|FL|GA|HI|ID|IL|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)\b/;
 
-function plainText(html: unknown): string {
-  if (typeof html !== "string") return "";
-  return html
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>|<\/li>|<\/h\d>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
+/** False only when every place a listing names is outside the US. */
+export function isUsLocation(location: string): boolean {
+  return location.split(/[;|\/]|\bor\b/).some((place) =>
+    place.trim() !== "" && (!NON_US.test(place) || US_NAMED.test(place) || US_STATE_CODE.test(place))
+  );
+}
+
+function decodeEntities(value: string): string {
+  return value
     .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&#39;|&apos;/gi, "'")
     .replace(/&quot;/gi, '"')
+    .replace(/&amp;/gi, "&");
+}
+
+export function plainText(html: unknown): string {
+  if (typeof html !== "string") return "";
+  // Greenhouse returns its HTML entity-escaped ("&lt;p&gt;"), so decode before
+  // stripping tags. Text that is already HTML must not be decoded first, or an
+  // escaped "&lt;" in the copy would be mistaken for a tag.
+  const markup = /<[a-z][^>]*>/i.test(html) ? html : decodeEntities(html);
+  return decodeEntities(markup
+    .replace(/<li[^>]*>/gi, "\n- ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>|<\/li>|<\/h\d>/gi, "\n")
+    .replace(/<\/?[a-z][^>]*>/gi, " "))
     .replace(/[ \t]+/g, " ")
+    .replace(/ *\n */g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -92,7 +113,7 @@ function relevance(title: string, description: string, query: string): number {
 
 function locationAllowed(value: string, requested?: string): boolean {
   const location = value || "Remote (US)";
-  if (NON_US.test(location) && !US_SIGNAL.test(location)) return false;
+  if (!isUsLocation(location)) return false;
   if (requested?.trim() && !/remote|united states|usa/i.test(requested)) {
     return location.toLocaleLowerCase().includes(requested.toLocaleLowerCase());
   }

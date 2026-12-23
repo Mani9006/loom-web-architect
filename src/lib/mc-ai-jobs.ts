@@ -48,7 +48,7 @@ export function defaultModelFor(kind: JobKind): JobModel {
 }
 
 /**
- * True when an error from waitForJob/runOnLocalWorker is the "Cancelled"
+ * True when an error from waitForJob is the "Cancelled"
  * rejection produced by an aborted signal, rather than a real job failure.
  * Callers that pass a signal tied to their own unmount should check this
  * before showing an error toast, so switching tabs mid-job doesn't look
@@ -227,10 +227,21 @@ export async function waitForJob(
         const trigger = async () => {
           if (resolved) return;
           const outcome = await requestCloudRun(jobId);
-          if (outcome.error && !online && !resolved) {
-            finish(null, new Error(outcome.error));
-          } else if (!outcome.error) {
+          if (resolved) return;
+          if (!outcome.error) {
             await checkRow();
+            return;
+          }
+          if (online) return;
+          // The request runs as long as the AI does, so a dropped connection
+          // says nothing about the job. Fail only if it was never picked up.
+          try {
+            const row = await fetchJob(jobId);
+            if (row?.status === "queued") finish(null, new Error(outcome.error));
+            // Otherwise it is running or finished, and polling collects it.
+          } catch {
+            // Offline. The server-side claim is atomic, so asking again is safe.
+            if (!resolved) cloudHandle = setTimeout(() => void trigger(), CLOUD_RETRY_MS);
           }
         };
         if (online) cloudHandle = setTimeout(() => void trigger(), CLOUD_FALLBACK_GRACE_MS);
@@ -251,6 +262,8 @@ export async function waitForJob(
 
 /** How long an online local worker gets to claim a job before the cloud runs it. */
 export const CLOUD_FALLBACK_GRACE_MS = 20_000;
+/** Delay before asking the cloud again after losing the connection. */
+const CLOUD_RETRY_MS = 5_000;
 
 async function isWorkerOnlineForJob(userId: string): Promise<boolean> {
   try {
@@ -295,26 +308,6 @@ async function fetchJob(jobId: string): Promise<AIJob | null> {
 }
 
 /**
- * One-shot helper: enqueue a job and return the result string when done.
- * Throws on error/timeout.
- */
-export async function runOnLocalWorker(
-  args: EnqueueArgs & { timeoutMs?: number; onProgress?: (status: JobStatus) => void; signal?: AbortSignal }
-): Promise<{ result: string; resultJson: unknown; jobId: string }> {
-  const { jobId } = await enqueueJob(args);
-  const job = await waitForJob(jobId, {
-    timeoutMs: args.timeoutMs,
-    onProgress: args.onProgress,
-    signal: args.signal,
-  });
-  return {
-    jobId,
-    result: job.result ?? "",
-    resultJson: job.result_json,
-  };
-}
-
-/**
  * Converts a row from the `resumes` table (Resume Builder schema) into a
  * single markdown string the AI tailor can read.
  *
@@ -328,7 +321,10 @@ export function resumeRowToMarkdown(row: any): string {
   const parts: string[] = [];
 
   const h = row.personal_info ?? {};
-  if (h.name) parts.push(`# ${h.name}`);
+  // The current editor saves the name as `fullName`; older rows use `name`.
+  const fullName = String(h.fullName || h.name || "").trim();
+  if (fullName) parts.push(`# ${fullName}`);
+  if (h.title) parts.push(String(h.title).trim());
   const contact = [h.email, h.phone, h.location, h.linkedin].filter(Boolean).join(" · ");
   if (contact) parts.push(contact);
 
@@ -391,6 +387,32 @@ export function resumeRowToMarkdown(row: any): string {
     for (const l of row.languages) {
       parts.push(`- ${l.language ?? ""}${l.proficiency ? ` (${l.proficiency})` : ""}`);
     }
+  }
+
+  // Rows saved before these columns existed keep the sections in _v2_extras.
+  const extras = h._v2_extras ?? {};
+  const listOf = (...values: unknown[]): any[] =>
+    (values.find((v) => Array.isArray(v) && v.length > 0) as any[] | undefined) ?? [];
+  const pushEntry = (title: unknown, org: unknown, date: unknown, bullets: unknown) => {
+    if (!title && !org) return;
+    parts.push(`**${title || org}**${title && org ? `, ${org}` : ""}${date ? ` (${date})` : ""}`);
+    if (Array.isArray(bullets)) for (const b of bullets) if (b) parts.push(`- ${b}`);
+  };
+
+  const volunteer = listOf(row.volunteer, extras.volunteer);
+  if (volunteer.length) {
+    parts.push("## Volunteer Experience");
+    for (const v of volunteer) pushEntry(v?.role, v?.organization, v?.date, v?.bullets);
+  }
+  const awards = listOf(row.awards, extras.awards);
+  if (awards.length) {
+    parts.push("## Awards");
+    for (const a of awards) pushEntry(a?.title, a?.issuer, a?.date, null);
+  }
+  for (const section of listOf(row.custom_sections, extras.customSections)) {
+    if (!section?.name || !Array.isArray(section.entries) || section.entries.length === 0) continue;
+    parts.push(`## ${section.name}`);
+    for (const e of section.entries) pushEntry(e?.title, e?.subtitle, e?.date, e?.bullets);
   }
 
   return parts.join("\n\n").trim();

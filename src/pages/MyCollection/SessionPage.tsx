@@ -14,6 +14,7 @@ import WorkerStatusBadge from "@/components/my-collection/WorkerStatusBadge";
 import SessionSettingsDialog from "@/components/my-collection/SessionSettingsDialog";
 import TrashDialog from "@/components/my-collection/TrashDialog";
 import ApplicationInboxTab from "@/components/my-collection/ApplicationInboxTab";
+import { resumePendingTailor } from "@/lib/mc-tailor";
 import { toUserFacingError } from "@/lib/user-facing-error";
 
 const TABS = ["discover", "resumes", "board", "inbox", "stats"] as const;
@@ -129,6 +130,12 @@ export default function SessionPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, reloadKey]);
 
+  // Collect a tailored resume whose run was interrupted by a page reload.
+  const loadedSessionId = session?.id;
+  useEffect(() => {
+    if (loadedSessionId) void resumePendingTailor(loadedSessionId);
+  }, [loadedSessionId]);
+
   if (!loading && !session) {
     return (
       <div className="container max-w-7xl mx-auto py-16 px-4 text-center" role="alert">
@@ -215,7 +222,7 @@ export default function SessionPage() {
           <ResumesTab sessionId={session.id} focusResumeId={focusResumeId} />
         </TabsContent>
         <TabsContent value="board" className="mt-6">
-          <BoardTab sessionId={session.id} key={boardReloadKey} />
+          <BoardTab sessionId={session.id} masterResumeId={session.master_resume_id} key={boardReloadKey} />
         </TabsContent>
         <TabsContent value="inbox" className="mt-6">
           <ApplicationInboxTab sessionId={session.id} />
