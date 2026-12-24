@@ -3,6 +3,13 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { decryptSecret, encryptSecret } from "../_shared/oauth-crypto.ts";
 import { classifyGmailPollFailure } from "../_shared/gmail-poll-failure.ts";
 import { chatFree } from "../_shared/llm.ts";
+import { deterministicClassification } from "../_shared/email-classification.ts";
+import {
+  emailStatusUpdate,
+  isForwardStatusMove,
+  matchEmailToJob,
+  normalizeEmailBody,
+} from "../_shared/email-job-matching.ts";
 import {
   applicationSenderDomain,
   extractApplicationCode,
@@ -16,7 +23,8 @@ const corsHeaders = {
 };
 
 const STATUS_MAP: Record<string, string> = {
-  confirmation: "viewed",
+  // A receipt proves the application arrived, not that anyone has read it.
+  confirmation: "applied",
   interview_invite: "interview",
   take_home: "take_home",
   reject: "rejected",
@@ -28,20 +36,16 @@ const STATUS_MAP: Record<string, string> = {
 // noisy.
 const NOTIFY_STATUSES = new Set(["interview", "take_home", "offer", "rejected"]);
 
-// Funnel order for auto-applied (source="email") status moves only — manual
-// board drags are unrestricted. Without this, a later, lower-signal email
-// (e.g. a duplicate ATS "application received" confirmation arriving after
-// an interview invite) would silently regress a job's kanban status, since
-// the classifier has no memory of what's already been recorded.
-// rejected/offer share the top rank because they're terminal outcomes that
-// should always be recorded once seen, never re-opened by an older signal.
-const STATUS_RANK: Record<string, number> = {
-  discovered: 0, saved: 1, applied: 2, viewed: 3, interview: 4, take_home: 5, offer: 6, rejected: 6,
-};
-function isForwardStatusMove(from: string, to: string): boolean {
-  if (to === "rejected" || to === "offer") return true;
-  return (STATUS_RANK[to] ?? 0) > (STATUS_RANK[from] ?? -1);
-}
+// Gmail lists newest first; ids are cheap, so list a deep backlog up front.
+const LIST_PAGE_SIZE = 100;
+const LIST_MAX_PAGES = 10;
+// Read in parallel so a backlog doesn't outlive a 10-minute verification code.
+const FETCH_BATCH_SIZE = 10;
+// Stop before the edge function's time limit; the next poll continues.
+const POLL_BUDGET_MS = 60_000;
+// Re-read a little before the cursor, since Gmail can index mail late.
+// Already stored messages are skipped by id.
+const CURSOR_OVERLAP_SECONDS = 120;
 
 type Classification = keyof typeof STATUS_MAP | "verification" | "other_recruiter" | "irrelevant";
 interface ClassifiedEmail {
@@ -163,38 +167,50 @@ async function pollOne(admin: any, connection: any, encryptionKey: string) {
       .eq("id", connection.id);
   }
 
-  const { data: trackedJobs } = await admin
+  const pollStartedAt = new Date();
+  const { data: trackedJobs, error: trackedJobsError } = await admin
     .from("mc_tracked_jobs")
-    .select("id,company,job_title,status,apply_url")
-    .eq("session_id", connection.session_id);
+    .select("id,company,job_title,status,apply_url,applied_at")
+    .eq("session_id", connection.session_id)
+    .is("deleted_at", null);
+  // Without the cards every email looks unrelated and would be skipped for good.
+  if (trackedJobsError) throw new Error(`tracked_jobs_${trackedJobsError.message}`);
 
   const sinceTs = connection.last_polled_at
-    ? Math.floor(new Date(connection.last_polled_at).getTime() / 1000)
+    ? Math.floor(new Date(connection.last_polled_at).getTime() / 1000) - CURSOR_OVERLAP_SECONDS
     : 0;
-  const gmailQuery = sinceTs ? `after:${sinceTs}` : "newer_than:7d";
-  const listResponse = await fetch(
-    `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(gmailQuery)}&maxResults=25`,
-    { headers: { authorization: `Bearer ${accessToken}` } },
-  );
-  if (!listResponse.ok) throw new Error(`gmail_list_${listResponse.status}`);
-  const list = await listResponse.json();
+  // The user's own replies must never move a card.
+  const gmailQuery = `${sinceTs ? `after:${sinceTs}` : "newer_than:7d"} -in:sent -in:drafts -in:chats`;
+  const messageIds = await listMessageIds(accessToken, gmailQuery);
+  const storedIds = await findStoredMessageIds(admin, connection.user_id, messageIds);
 
   let processed = 0;
   let statusUpdates = 0;
-  for (const messageRef of list.messages ?? []) {
-    const { data: existing } = await admin
-      .from("mc_inbound_emails")
-      .select("id")
-      .eq("user_id", connection.user_id)
-      .eq("message_id", messageRef.id)
-      .maybeSingle();
-    if (existing) continue;
+  let lastHandledAt: string | null = null;
+  let stopReason: string | null = null;
+  // Oldest first, so the latest news about a job decides where its card ends up.
+  const pendingIds = messageIds.filter((id) => !storedIds.has(id)).reverse();
+  let batch: Response[] = [];
+  for (const [index, messageId] of pendingIds.entries()) {
+    if (Date.now() - pollStartedAt.getTime() > POLL_BUDGET_MS) {
+      stopReason = "time_budget";
+      break;
+    }
 
-    const messageResponse = await fetch(
-      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${messageRef.id}?format=full`,
-      { headers: { authorization: `Bearer ${accessToken}` } },
-    );
-    if (!messageResponse.ok) continue;
+    if (index % FETCH_BATCH_SIZE === 0) {
+      batch = await Promise.all(pendingIds.slice(index, index + FETCH_BATCH_SIZE).map((id) =>
+        fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full`, {
+          headers: { authorization: `Bearer ${accessToken}` },
+        })
+      ));
+    }
+    const messageResponse = batch[index % FETCH_BATCH_SIZE];
+    // Deleted between listing and reading.
+    if (messageResponse.status === 404) continue;
+    if (!messageResponse.ok) {
+      stopReason = `gmail_list_${messageResponse.status}`;
+      break;
+    }
     const message = await messageResponse.json();
     const headers: Record<string, string> = {};
     for (const header of message.payload?.headers ?? []) {
@@ -203,7 +219,7 @@ async function pollOne(admin: any, connection: any, encryptionKey: string) {
 
     const subject = headers.subject || "";
     const fromEmail = headers.from || "";
-    const bodyText = normalizeBody(extractBody(message.payload) || message.snippet || "");
+    const bodyText = normalizeEmailBody(extractBody(message.payload) || message.snippet || "");
     const receivedAt = message.internalDate
       ? new Date(Number(message.internalDate)).toISOString()
       : new Date().toISOString();
@@ -223,19 +239,23 @@ async function pollOne(admin: any, connection: any, encryptionKey: string) {
       ? verificationCode
       : null;
 
-    let matched = (trackedJobs ?? []).find((job: any) => emailMatchesJob(job, subject, fromEmail, bodyText));
+    const match = matchEmailToJob<any>(trackedJobs ?? [], { subject, from: fromEmail, body: bodyText });
+    let matched = match.job;
     // OTP mail often names no company ("Your verification code"); link through
     // the ATS sender domain to the tracked job's apply_url host. Code mail
-    // only — other mail keeps the company/title match so existing kanban
-    // auto-move behavior is unchanged.
+    // only — other mail must match on company (see email-job-matching.ts).
     if (!matched && activeCode && fromApplicationSender) {
       matched = linkCodeEmailToJob(trackedJobs ?? [], fromEmail, combinedText);
     }
     // Unmatched mail is skipped unless it carries a code from an application
     // sender; those still land in the inbox (unlinked) for the OTP flow.
-    if (!matched && !(activeCode && fromApplicationSender)) continue;
+    // Mail that fits several cards equally is stored without moving any.
+    if (!matched && !match.relevant && !(activeCode && fromApplicationSender)) {
+      lastHandledAt = receivedAt;
+      continue;
+    }
 
-    const classification = matched
+    const classification = matched || match.relevant
       ? await classifyEmail({ subject, from: fromEmail, body: bodyText })
       : { classification: "verification" as Classification, confidence: 1, summary: "Employer verification code" };
 
@@ -245,7 +265,7 @@ async function pollOne(admin: any, connection: any, encryptionKey: string) {
         user_id: connection.user_id,
         session_id: connection.session_id,
         tracked_job_id: matched?.id ?? null,
-        message_id: messageRef.id,
+        message_id: messageId,
         from_email: fromEmail,
         to_email: connection.gmail_email,
         subject,
@@ -265,27 +285,36 @@ async function pollOne(admin: any, connection: any, encryptionKey: string) {
       .select("id")
       .single();
     if (insertError) {
-      // message_id is UNIQUE — this fires when two overlapping polls (e.g. a
-      // cron tick racing a user-triggered "Check inbox now") both pass the
-      // non-atomic existence check above. Don't count it as processed or
-      // apply a status move a concurrent call already recorded.
-      console.error("mc-gmail-poll insert", connection.id, messageRef.id, insertError);
-      continue;
+      // (user_id, message_id) is unique: an overlapping poll (a cron tick
+      // racing "Check inbox now") already recorded this one and its move.
+      if (insertError.code === "23505") {
+        lastHandledAt = receivedAt;
+        continue;
+      }
+      console.error("mc-gmail-poll insert", connection.id, messageId, insertError);
+      stopReason = "store_failed";
+      break;
     }
     processed += 1;
+    lastHandledAt = receivedAt;
 
     const newStatus = STATUS_MAP[classification.classification];
     if (
       matched &&
       newStatus &&
       classification.confidence >= 0.8 &&
-      newStatus !== matched.status &&
       isForwardStatusMove(matched.status, newStatus)
     ) {
-      const { error: statusUpdateError } = await admin
+      const previousStatus = matched.status;
+      const update = emailStatusUpdate(matched, newStatus, receivedAt);
+      // Only move the card if the user hasn't moved or trashed it meanwhile.
+      const { data: movedRows, error: statusUpdateError } = await admin
         .from("mc_tracked_jobs")
-        .update({ status: newStatus })
-        .eq("id", matched.id);
+        .update(update)
+        .eq("id", matched.id)
+        .eq("status", previousStatus)
+        .is("deleted_at", null)
+        .select("id");
       if (statusUpdateError) {
         // The status never changed in the DB, so skip the history row and the
         // status-change email — the user must not be alerted to a move that
@@ -293,10 +322,13 @@ async function pollOne(admin: any, connection: any, encryptionKey: string) {
         console.error("mc-gmail-poll status update", connection.id, matched.id, statusUpdateError);
         continue;
       }
+      if (!movedRows?.length) continue;
+      // Later messages in this run must see the new status.
+      Object.assign(matched, update);
       await admin.from("mc_status_history").insert({
         tracked_job_id: matched.id,
         user_id: connection.user_id,
-        status_from: matched.status,
+        status_from: previousStatus,
         status_to: newStatus,
         source: "email",
         email_id: emailRow?.id,
@@ -316,19 +348,51 @@ async function pollOne(admin: any, connection: any, encryptionKey: string) {
     }
   }
 
-  await admin
-    .from("mc_gmail_connections")
-    .update({ last_polled_at: new Date().toISOString() })
-    .eq("id", connection.id);
+  // After an early stop, resume from the last message handled so nothing is
+  // skipped. Otherwise use the start time: mail can arrive during the run.
+  const cursor = stopReason ? lastHandledAt : pollStartedAt.toISOString();
+  if (cursor) {
+    await admin
+      .from("mc_gmail_connections")
+      .update({ last_polled_at: cursor })
+      .eq("id", connection.id);
+  }
+  if (stopReason && stopReason !== "time_budget") throw new Error(stopReason);
   return { processed, statusUpdates };
 }
 
-function emailMatchesJob(job: any, subject: string, from: string, body: string): boolean {
-  const haystack = `${subject}\n${from}\n${body}`.toLowerCase();
-  const company = String(job.company || "").trim().toLowerCase();
-  const title = String(job.job_title || "").trim().toLowerCase();
-  return Boolean((company.length >= 3 && haystack.includes(company)) ||
-    (title.length >= 5 && haystack.includes(title)));
+/** Matching message ids, newest first (Gmail's order). */
+async function listMessageIds(accessToken: string, query: string): Promise<string[]> {
+  const ids: string[] = [];
+  let pageToken = "";
+  for (let page = 0; page < LIST_MAX_PAGES; page += 1) {
+    const params = new URLSearchParams({ q: query, maxResults: String(LIST_PAGE_SIZE) });
+    if (pageToken) params.set("pageToken", pageToken);
+    const response = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages?${params}`, {
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    if (!response.ok) throw new Error(`gmail_list_${response.status}`);
+    const list = await response.json();
+    for (const message of list.messages ?? []) ids.push(message.id);
+    pageToken = list.nextPageToken || "";
+    if (!pageToken) return ids;
+  }
+  console.warn("mc-gmail-poll backlog exceeds the list limit; oldest messages skipped", ids.length);
+  return ids;
+}
+
+async function findStoredMessageIds(admin: any, userId: string, ids: string[]): Promise<Set<string>> {
+  const stored = new Set<string>();
+  for (let i = 0; i < ids.length; i += LIST_PAGE_SIZE) {
+    const { data, error } = await admin
+      .from("mc_inbound_emails")
+      .select("message_id")
+      .eq("user_id", userId)
+      .in("message_id", ids.slice(i, i + LIST_PAGE_SIZE));
+    if (error) throw new Error(`stored_messages_${error.message}`);
+    for (const row of data ?? []) stored.add(row.message_id);
+  }
+  return stored;
 }
 
 // Link an OTP email to a tracked job via the ATS sender domain vs apply_url
@@ -399,18 +463,6 @@ function decodeBase64Url(value: string): string {
   }
 }
 
-function normalizeBody(value: string): string {
-  return value
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 12_000);
-}
-
 function redactVerificationCode(value: string, code: string | null): string {
   if (!value || !code) return value;
   return value.replace(new RegExp(escapeRegExp(code), "gi"), "[verification code]");
@@ -467,26 +519,6 @@ async function notifyStatusChange(
   } catch (err) {
     console.error(`[mc-gmail-poll] status email error (${detail.newStatus}):`, err);
   }
-}
-
-function deterministicClassification(text: string): ClassifiedEmail | null {
-  const value = text.toLowerCase();
-  if (/we (?:have )?(?:decided|chosen) (?:to )?(?:move forward with|extend).{0,80}(?:offer|position)|offer letter|pleased to offer/.test(value)) {
-    return { classification: "offer", confidence: 0.96, summary: "Offer received", next_action: "Review the offer details and response deadline." };
-  }
-  if (/interview|schedule (?:a|your) (?:call|conversation)|availability for (?:a|the) call/.test(value)) {
-    return { classification: "interview_invite", confidence: 0.92, summary: "Interview invitation received", next_action: "Confirm availability and prepare for the conversation." };
-  }
-  if (/take[- ]?home|coding (?:test|challenge|assessment)|technical assessment|complete (?:the|this) assessment|hackerrank|codility|codesignal|karat|hirevue|online assessment|assessment invitation|test invitation|aptitude test/.test(value)) {
-    return { classification: "take_home", confidence: 0.92, summary: "Assessment requested", next_action: "Review the instructions and completion deadline." };
-  }
-  if (/unfortunately|not (?:be )?moving forward|other candidates|will not proceed|not selected/.test(value)) {
-    return { classification: "reject", confidence: 0.93, summary: "Application was not selected" };
-  }
-  if (/application (?:has been )?(?:received|submitted)|thank you for applying|we received your application/.test(value)) {
-    return { classification: "confirmation", confidence: 0.94, summary: "Application received" };
-  }
-  return null;
 }
 
 async function classifyEmail(input: { subject: string; from: string; body: string }): Promise<ClassifiedEmail> {
