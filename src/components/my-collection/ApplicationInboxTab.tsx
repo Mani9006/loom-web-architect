@@ -7,7 +7,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/hooks/use-toast";
 import { supabase } from "@/integrations/supabase/client";
 import { toUserFacingError } from "@/lib/user-facing-error";
-import { Check, CheckCheck, Clipboard, Inbox, MailOpen, RefreshCw, ShieldCheck } from "lucide-react";
+import { Briefcase, Check, CheckCheck, Clipboard, Inbox, MailOpen, RefreshCw, ShieldCheck } from "lucide-react";
 import LoadErrorCard from "./LoadErrorCard";
 import GmailConnectCard from "./GmailConnectCard";
 
@@ -23,6 +23,7 @@ interface InboxMessage {
   verification_code_expires_at: string | null;
   is_read: boolean;
   received_at: string;
+  tracked_job_id: string | null;
 }
 
 const labels: Record<string, string> = {
@@ -32,6 +33,7 @@ const labels: Record<string, string> = {
   reject: "Not selected",
   offer: "Offer",
   other_recruiter: "Recruiter update",
+  verification: "Verification code",
   irrelevant: "Other",
 };
 
@@ -41,12 +43,15 @@ export default function ApplicationInboxTab({ sessionId }: { sessionId: string }
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState(false);
+  const [jobLabels, setJobLabels] = useState<Record<string, string>>({});
 
   const load = useCallback(async () => {
     const { data, error } = await (supabase as any)
       .from("mc_inbound_emails")
-      .select("id,from_email,subject,body_preview,classification,classification_summary,next_action,verification_code,verification_code_expires_at,is_read,received_at")
+      .select("id,from_email,subject,body_preview,classification,classification_summary,next_action,verification_code,verification_code_expires_at,is_read,received_at,tracked_job_id")
       .eq("session_id", sessionId)
+      // e.g. a shop receipt from a company the user also applied to
+      .or("classification.is.null,classification.neq.irrelevant")
       .order("received_at", { ascending: false })
       .limit(100);
     if (error) {
@@ -54,7 +59,19 @@ export default function ApplicationInboxTab({ sessionId }: { sessionId: string }
       throw error;
     }
     setLoadError(false);
-    setMessages((data as InboxMessage[]) ?? []);
+    const rows = (data as InboxMessage[]) ?? [];
+    setMessages(rows);
+
+    // Name the board card each message updated. Messages still work without it.
+    const jobIds = [...new Set(rows.map((row) => row.tracked_job_id).filter(Boolean))];
+    if (jobIds.length === 0) return;
+    const { data: jobs } = await (supabase as any)
+      .from("mc_tracked_jobs")
+      .select("id,company,job_title")
+      .in("id", jobIds);
+    if (jobs) {
+      setJobLabels(Object.fromEntries(jobs.map((job: any) => [job.id, `${job.job_title} at ${job.company}`])));
+    }
   }, [sessionId]);
 
   useEffect(() => {
@@ -155,7 +172,7 @@ export default function ApplicationInboxTab({ sessionId }: { sessionId: string }
             <h2 className="text-base font-semibold">Application messages</h2>
             {unread > 0 && <Badge>{unread} unread</Badge>}
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">Only messages linked to jobs in this workspace appear here.</p>
+          <p className="mt-1 text-xs text-muted-foreground">Messages about jobs on your board, plus verification codes from employers. New replies move your cards automatically.</p>
         </div>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" onClick={markAllRead} disabled={!unread}>
@@ -201,6 +218,12 @@ export default function ApplicationInboxTab({ sessionId }: { sessionId: string }
                       {message.classification && <Badge variant="secondary">{labels[message.classification] || "Update"}</Badge>}
                     </div>
                     <p className="mt-0.5 truncate text-xs text-muted-foreground">{message.from_email}</p>
+                    {message.tracked_job_id && jobLabels[message.tracked_job_id] && (
+                      <p className="mt-1 flex items-center gap-1 text-xs text-muted-foreground">
+                        <Briefcase className="h-3 w-3 shrink-0" />
+                        <span className="truncate">{jobLabels[message.tracked_job_id]}</span>
+                      </p>
+                    )}
                     {message.classification_summary && <p className="mt-3 text-sm">{message.classification_summary}</p>}
                     {message.body_preview && <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground">{message.body_preview}</p>}
                     {message.next_action && <p className="mt-2 text-xs font-medium text-primary">Next: {message.next_action}</p>}
